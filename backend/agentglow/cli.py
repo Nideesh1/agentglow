@@ -22,6 +22,22 @@ def capture_prompts(host: str, env: dict | None = None) -> bool:
     return False
 
 
+def capture_finals(host: str, ingest_key: str | None, env: dict | None = None) -> bool:
+    """AGENTGLOW_CAPTURE_FINALS=1 keeps each Claude Code session's last assistant reply (redacted, shortened) for the
+    session feed (GET /v1/sessions), never the user's prompts. Honoured on a loopback bind, or with an ingest key
+    (then only callers sending that key get the text); otherwise ignored with a warning. Prompt capture implies it."""
+    e = env if env is not None else os.environ
+    if capture_prompts(host, e):
+        return True
+    if e.get("AGENTGLOW_CAPTURE_FINALS") != "1":
+        return False
+    if host in LOOPBACK or ingest_key:
+        return True
+    print(f"agentglow: AGENTGLOW_CAPTURE_FINALS ignored: listening on {host} without an ingest key "
+          "(set --ingest-key / AGENTGLOW_INGEST_KEY, or bind 127.0.0.1)", file=sys.stderr, flush=True)
+    return False
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="agentglow", description="Live 3D views of agent systems from OpenTelemetry spans")
     ap.add_argument("--version", action="version", version=f"agentglow {__version__}")
@@ -59,6 +75,9 @@ def main(argv: list[str] | None = None) -> None:
     capture = capture_prompts(args.host)
     if capture:
         print("agentglow: prompts: captured (local only, AGENTGLOW_CAPTURE_PROMPTS=1)", flush=True)
+    finals = capture_finals(args.host, args.ingest_key, {k: v for k, v in os.environ.items() if k != "AGENTGLOW_CAPTURE_PROMPTS"})
+    if finals and not capture:
+        print("agentglow: session feed: last assistant replies kept (AGENTGLOW_CAPTURE_FINALS=1)", flush=True)
     if args.host not in LOOPBACK and not (args.secret and args.ingest_key):
         import logging
 
@@ -71,7 +90,8 @@ def main(argv: list[str] | None = None) -> None:
             log.warning("agentglow: listening on %s without --ingest-key / AGENTGLOW_INGEST_KEY: anyone who can reach "
                         "it can post spans. Set an ingest key before exposing this beyond localhost.", args.host)
     uvicorn.run(create_app(falkor_url=args.falkor, secret=args.secret, ingest_key=args.ingest_key,
-                           capture_prompts=capture, run_idle_min=args.run_idle_min), host=args.host,
+                           capture_prompts=capture, run_idle_min=args.run_idle_min,
+                           capture_finals=finals), host=args.host,
                 port=args.port, log_level="warning")
 
 

@@ -91,6 +91,18 @@ def prompt_text(v: object) -> str:
     return s if len(s) <= PROMPT_MAX else s[: PROMPT_MAX - 1].rstrip() + "…"
 
 
+FINAL_MAX = 500
+
+
+def final_text(v: object, n: int = FINAL_MAX) -> str:
+    """Assistant final text for the session feed (opt-in capture only) -> secrets redacted, whitespace runs collapsed
+    (it is read aloud / shown on one line), max `n` chars."""
+    if not isinstance(v, str):
+        return ""
+    s = TITLE_WS_RE.sub(" ", redact(v)).strip()
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
 def redact(s: str) -> str:
     return SECRET_RE.sub(REDACTED, s) if isinstance(s, str) else s
 

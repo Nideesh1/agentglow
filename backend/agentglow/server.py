@@ -180,7 +180,8 @@ def ingest_key_ok(keys: tuple[bytes, ...], request: Request) -> bool:
 # ---------------------------------------------------------------------- app
 def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_webhook: str | None = None,
                run_transport=None, approve_webhook: str | None = None, secret: str | None = None, ingest_key: str | list[str] | None = None,
-               capture_prompts: bool = False, run_idle_min: float | None = None) -> FastAPI:
+               capture_prompts: bool = False, run_idle_min: float | None = None,
+               capture_finals: bool = False) -> FastAPI:
     """`run_webhook` (or AGENTGLOW_RUN_WEBHOOK): URL that POST /live/run forwards `{topic, scope?}` to (your trigger
     endpoint); the UI shows "Run agents" only when it is set. GET /live/run proxies `GET <webhook>` for an optional
     `{workflows: [{id, label, topic}]}` listing (the UI's workflow picker). `run_transport` is an optional httpx transport (tests).
@@ -193,9 +194,13 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     /v1/claude-code and /live/topology require `x-api-key: <key>` (or `Authorization: Bearer <key>`), else 401. Unset (dev): open.
     `capture_prompts`: keep Claude Code user prompts (redacted, capped) as `chat` events. Never read from the env here:
     only `agentglow serve` turns it on (AGENTGLOW_CAPTURE_PROMPTS=1 with a loopback --host).
+    `capture_finals`: keep each Claude Code session's last assistant reply (redacted, shortened) as `last_message` in
+    the session feed (GET /v1/sessions). Implied by `capture_prompts`. Never read from the env here: `agentglow serve`
+    turns it on (AGENTGLOW_CAPTURE_FINALS=1 with a loopback --host or an ingest key). With an ingest key configured,
+    only callers sending it get `last_message`.
     `run_idle_min` (or AGENTGLOW_RUN_IDLE_MIN, default 30, 0 = off): an open run with no events this long that is not
     waiting (no open wait / approval / sleep, or only ones whose `until` passed) is closed as abandoned."""
-    hub = hub or Hub(capture_prompts=capture_prompts,
+    hub = hub or Hub(capture_prompts=capture_prompts, capture_finals=capture_finals or capture_prompts,
                      run_idle_ms=None if run_idle_min is None else int(max(0.0, run_idle_min) * 60_000))
     falkor_url = falkor_url or os.environ.get("AGENTGLOW_FALKOR_URL")
     run_webhook = run_webhook or os.environ.get("AGENTGLOW_RUN_WEBHOOK") or None
@@ -330,6 +335,52 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
 
         return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    # ---- session status feed (sessions.py, docs/SPEC.md "Session feed"): viewer auth; the assistant's final text
+    # only when capture is on and, with an ingest key configured, only for callers that send it
+    def feed_access(request: Request):
+        f = viewer(request)
+        finals = hub.feed.capture_finals and ingest_key_ok(ingest_keys, request)
+
+        def ok(scope: str | None, run_id: str | None) -> bool:
+            return f.empty or ((not f.scope or scope == f.scope) and (not f.run or run_id == f.run))
+
+        return ok, finals
+
+    @app.get("/v1/sessions")
+    def sessions(request: Request):
+        """Current Claude Code sessions: `{version, sessions: [{session_id, title, cwd_name, state, since,
+        last_message, needs}]}`, most recently active first."""
+        ok, finals = feed_access(request)
+        return hub.feed.list(lambda s: ok(s.scope, s.run_id), finals)
+
+    @app.get("/v1/sessions/stream")
+    async def sessions_stream(request: Request):
+        """SSE of session state transitions `{session_id, title, cwd_name, from, to, at, last_message?, needs?}`.
+        A reconnect with Last-Event-ID gets the transitions it missed (same server instance, last 1000)."""
+        ok, finals = feed_access(request)
+        feed = hub.feed
+        sub = feed.subscribe()
+        replay = feed.replay(feed.resume_after(request.headers.get("last-event-id", "")),
+                             lambda t: ok(t["scope"], t["run_id"]))
+
+        async def gen():
+            try:
+                yield "retry: 2000\n\n"
+                for t in replay:
+                    yield sse(feed.public(t, finals), feed.event_id(t))
+                while not await request.is_disconnected():
+                    try:
+                        t = await asyncio.wait_for(sub.queue.get(), timeout=KEEPALIVE_S)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if ok(t["scope"], t["run_id"]):
+                        yield sse(feed.public(t, finals), feed.event_id(t))
+            finally:
+                feed.unsubscribe(sub)
+
+        return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     @app.post("/live/topology")
     async def topology(body: dict, request: Request):
         require_ingest_key(request)
@@ -352,7 +403,8 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     def health(request: Request):
         base = {"ok": True, "version": __version__, "ui": (STATIC / "index.html").exists(), "run": bool(run_webhook),
                 "approve": bool(approve_webhook),
-                "auth": bool(secret), "ingest_auth": bool(ingest_keys), "prompts": hub.claude_code.capture_prompts}
+                "auth": bool(secret), "ingest_auth": bool(ingest_keys), "prompts": hub.claude_code.capture_prompts,
+                "finals": hub.feed.capture_finals}
         f = viewer(request, required=False)
         if f is None:  # secure mode without a token: liveness only
             return base

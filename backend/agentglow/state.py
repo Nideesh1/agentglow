@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 
 from .claude_code import ClaudeCodeAdapter, env_ms
 from .mapper import Mapper
-from .scrub import scrub_span
+from .scrub import scrub_hook, scrub_span
+from .sessions import SessionFeed
 
 
 @dataclass(frozen=True)
@@ -45,9 +46,13 @@ ABANDON_EVERY_MS = 60_000  # how often the abandoned-run check runs
 
 class Hub:
     def __init__(self, buffer: int | None = None, capture_prompts: bool = False, idle_ms: int | None = None,
-                 run_idle_ms: int | None = None) -> None:
+                 run_idle_ms: int | None = None, capture_finals: bool | None = None,
+                 done_ms: int | None = None) -> None:
         self.mapper = Mapper()
         self.claude_code = ClaudeCodeAdapter(capture_prompts=capture_prompts)
+        # session status feed (GET /v1/sessions): final texts only with capture (prompt capture implies it)
+        self.feed = SessionFeed(capture_finals=capture_prompts if capture_finals is None else capture_finals,
+                                done_ms=done_ms, idle_ms=self.claude_code.idle_ms)
         # replay buffer (events); AGENTGLOW_BUFFER overrides the default (small values exercise the snapshot path)
         self.buffer: deque[dict] = deque(maxlen=buffer or int(os.environ.get("AGENTGLOW_BUFFER") or 5000))
         self.live = LiveState()  # open runs' state-carrying events, replayed once they left the buffer
@@ -102,7 +107,10 @@ class Hub:
     def ingest_hook(self, payload: dict, now_ms: int, scope: str | None = None) -> int:
         """Claude Code hook payload (scrubbed by the adapter before it builds spans). `scope` (hook URL `?scope=`)
         becomes the scope of the runs it builds."""
-        return self._ingest_cc(self.claude_code.handle(payload, now_ms), scope)
+        n = self._ingest_cc(self.claude_code.handle(payload, now_ms), scope)
+        if isinstance(payload, dict):  # never the prompt: the feed gets the payload scrubbed without it
+            self.feed.hook(scrub_hook(payload), now_ms, scope, self.claude_code.session_info)
+        return n
 
     def ingest_events(self, items: list, now_ms: int, scope: str | None = None) -> int:
         """Flat events (POST /v1/events, agentglow.pulse()): docs/SPEC.md "Backend services" > "Flat events".
@@ -117,6 +125,7 @@ class Hub:
     def tick(self, now_ms: int) -> None:
         self.publish(self.mapper.tick(now_ms))
         self._ingest_cc(self.claude_code.tick(now_ms))
+        self.feed.tick(now_ms, self.claude_code.session_info)
         self.publish(self._idle_tick(now_ms))
         if now_ms >= self.abandon_at:
             self.abandon_at = now_ms + ABANDON_EVERY_MS
