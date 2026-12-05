@@ -124,6 +124,7 @@ agentglow serve [--host 0.0.0.0] [--port 8100] [--falkor redis://localhost:6379/
 | `GET /live/graph` | graph sample for the scenes from FalkorDB (`--falkor` / `AGENTGLOW_FALKOR_URL`), else an empty graph |
 | `POST /v1/claude-code` | Claude Code HTTP hooks → its main agent + subagents in 3D (see `examples/claude-code`) |
 | `GET /v1/ws`, `GET /v1/sessions` | Claude Code session status feed (below; `/v1/sessions/stream` = SSE fallback) |
+| `GET /v1/sessions/{id}/messages` | one session's chat history (prompts / replies, opt-in capture; below) |
 | `GET /live/health` | `{ok, version, ui, run, approve, auth, ingest_auth, prompts, finals}` (+ counts for a valid viewer) |
 | `POST /live/run` `{topic, scope?, workflow?}` | optional: forwards to `AGENTGLOW_RUN_WEBHOOK` (your trigger endpoint) and returns its JSON, e.g. `{run_id}`; health reports `run: true` and the UI shows "▶ Run agents" only when it is set. `GET /live/run` proxies the webhook's `GET` (`{workflows: [{id, label, topic}]}`) for the HUD's workflow picker |
 | `POST /live/approve` `{run_id, agent_id?, step?, approve, note?}` | optional: forwards a human's approve / reject of an open wait to `AGENTGLOW_APPROVE_WEBHOOK`; health reports `approve: true` and the HUD shows Approve / Reject on agents waiting on a human only when it is set (docs/SPEC.md) |
@@ -151,6 +152,12 @@ same snapshot over HTTP; `host` = `AGENTGLOW_HOSTNAME`, else the hostname).
 `last_message` (the last reply, redacted, one line, max 500 chars) is `null` unless the server runs with
 `AGENTGLOW_CAPTURE_FINALS=1` (replies only, never prompts) on `127.0.0.1`, or with an ingest key (then only callers
 sending `x-api-key` get it). Contract: docs/SPEC.md "Session feed".
+
+Chat history (the `/sessions` page): each user prompt (with `AGENTGLOW_CAPTURE_PROMPTS=1`, loopback only) and each
+assistant reply (with final capture) is kept as `{id, session_id, host, role, text, at}` (full text, redacted, max
+20000 chars, last 200 per session, in memory). `GET /v1/sessions/{id}/messages?after=<id>` reads it; the WebSocket
+sends `{"type": "message", ...}` frames live (and replays them on `{"type": "resume", "messages_after": <id>}`).
+Same auth and ingest-key gate as `last_message`.
 
 ## Show each user only their agents
 

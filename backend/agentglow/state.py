@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from .claude_code import ClaudeCodeAdapter, env_ms
 from .mapper import Mapper
-from .scrub import scrub_hook, scrub_span
+from .scrub import MESSAGE_MAX, scrub_hook, scrub_span
 from .sessions import SessionFeed
 
 
@@ -50,9 +50,10 @@ class Hub:
                  done_ms: int | None = None) -> None:
         self.mapper = Mapper()
         self.claude_code = ClaudeCodeAdapter(capture_prompts=capture_prompts)
-        # session status feed (GET /v1/sessions): final texts only with capture (prompt capture implies it)
+        # session status feed (GET /v1/sessions) and its message history: assistant replies only with final capture
+        # (prompt capture implies it), user prompts only with prompt capture
         self.feed = SessionFeed(capture_finals=capture_prompts if capture_finals is None else capture_finals,
-                                done_ms=done_ms, idle_ms=self.claude_code.idle_ms)
+                                done_ms=done_ms, idle_ms=self.claude_code.idle_ms, capture_prompts=capture_prompts)
         # replay buffer (events); AGENTGLOW_BUFFER overrides the default (small values exercise the snapshot path)
         self.buffer: deque[dict] = deque(maxlen=buffer or int(os.environ.get("AGENTGLOW_BUFFER") or 5000))
         self.live = LiveState()  # open runs' state-carrying events, replayed once they left the buffer
@@ -108,8 +109,9 @@ class Hub:
         """Claude Code hook payload (scrubbed by the adapter before it builds spans). `scope` (hook URL `?scope=`)
         becomes the scope of the runs it builds."""
         n = self._ingest_cc(self.claude_code.handle(payload, now_ms), scope)
-        if isinstance(payload, dict):  # never the prompt: the feed gets the payload scrubbed without it
-            self.feed.hook(scrub_hook(payload), now_ms, scope, self.claude_code.session_info)
+        if isinstance(payload, dict):  # the prompt only with prompt capture (same scrub path as the adapter's chat)
+            p = scrub_hook(payload, keep_prompt=self.feed.capture_prompts, prompt_max=MESSAGE_MAX)
+            self.feed.hook(p, now_ms, scope, self.claude_code.session_info)
         return n
 
     def ingest_events(self, items: list, now_ms: int, scope: str | None = None) -> int:

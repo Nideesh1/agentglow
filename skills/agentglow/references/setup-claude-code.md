@@ -118,6 +118,10 @@ reply, redacted, one line, max 500) stays `null` unless the server runs with `AG
 before `npx agentglow setup` / `start`; loopback, or an ingest key that callers must send). Same viewer auth as
 `/live/stream`. Contract: docs/SPEC.md "Session feed".
 
+To read the conversations: open `http://localhost:8100/sessions` (a session list plus each session's chat thread,
+live). Prompts show with `AGENTGLOW_CAPTURE_PROMPTS=1`, replies with `AGENTGLOW_CAPTURE_FINALS=1`; scripts read the
+same history with `GET /v1/sessions/{id}/messages` and `{"type": "message"}` WebSocket frames.
+
 ## Privacy
 
 Local only by default. Prompts, emails and account / org ids are dropped and secret-looking values redacted before

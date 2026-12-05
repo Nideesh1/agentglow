@@ -9,7 +9,10 @@ put identity data, raw user prompts or secrets into world events. See docs/SPEC.
   `llm_request.context` unless it is a short label (Claude Code sends "interaction"/"tool").
   Opt-in exception: `scrub_hook(p, keep_prompt=True)` (server env AGENTGLOW_CAPTURE_PROMPTS=1, honoured only on a
   loopback bind, see cli.py) keeps the Claude Code hook prompt as `agentglow_prompt` (`prompt_text`: secrets
-  redacted, max PROMPT_MAX chars). OTel prompt keys stay dropped either way.
+  redacted, max PROMPT_MAX chars; the session feed's message history passes `prompt_max=MESSAGE_MAX`). OTel prompt
+  keys stay dropped either way.
+- Session feed messages (opt-in, `message_text`): secrets redacted, line breaks kept (rendered as markdown), max
+  MESSAGE_MAX chars.
 - A skill name (`agentglow.skill`) is reduced to `[A-Za-z0-9:_.-]`, max 64 chars (`skill_name`); nothing else
   about a skill use (args, prompt text) is ever carried in the skill event.
 - Decision labels (`agentglow.decision.*`, see docs/SPEC.md "Decisions"): `decision_text`: secrets redacted, control
@@ -46,6 +49,7 @@ SKILL_KEY = "agentglow.skill"
 SKILL_BAD_RE = re.compile(r"[^A-Za-z0-9:_.-]+")
 TITLE_MAX = 60
 PROMPT_MAX = 2000
+MESSAGE_MAX = 20_000  # one session feed message (user prompt / assistant reply), full text up to this
 STEP_MAX = 40
 TITLE_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]+")
 
@@ -83,12 +87,18 @@ def decision_text(v: object, n: int = 80) -> str:
     return s if len(s) <= n else s[: n - 1].rstrip() + "…"
 
 
-def prompt_text(v: object) -> str:
-    """User prompt (opt-in capture only) → secrets redacted, trimmed, max PROMPT_MAX chars."""
+def prompt_text(v: object, n: int = PROMPT_MAX) -> str:
+    """User prompt (opt-in capture only) → secrets redacted, trimmed, max `n` chars (default PROMPT_MAX)."""
     if not isinstance(v, str):
         return ""
     s = redact(v).strip()
-    return s if len(s) <= PROMPT_MAX else s[: PROMPT_MAX - 1].rstrip() + "…"
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def message_text(v: object, n: int = MESSAGE_MAX) -> str:
+    """A session feed message (user prompt / assistant reply, opt-in capture only) → secrets redacted, trimmed, line
+    breaks kept, max `n` chars."""
+    return prompt_text(v, n)
 
 
 FINAL_MAX = 500
@@ -139,11 +149,11 @@ def scrub_span(span: dict) -> dict:
     return {**span, "name": redact(span.get("name") or "span"), "attributes": scrub_attrs(span.get("attributes"))}
 
 
-def scrub_hook(p: dict, keep_prompt: bool = False) -> dict:
+def scrub_hook(p: dict, keep_prompt: bool = False, prompt_max: int = PROMPT_MAX) -> dict:
     """Claude Code hook payload → copy without identity keys or the user's prompt (secrets redacted). A
     `<task-notification>` prompt (a background subagent reporting back, written by Claude Code, not the user) is
     reduced to `agentglow_notification` + its `<summary>` so the adapter can still resume that run. `keep_prompt`
-    (opt-in, local servers only): any other prompt is kept as `agentglow_prompt` (`prompt_text`)."""
+    (opt-in, local servers only): any other prompt is kept as `agentglow_prompt` (`prompt_text`, max `prompt_max`)."""
     if not isinstance(p, dict):
         return {}
     out = {k: _value(v) for k, v in p.items() if not drop_key(str(k)) and k not in HOOK_PROMPT_KEYS}
@@ -151,8 +161,8 @@ def scrub_hook(p: dict, keep_prompt: bool = False) -> dict:
     if re.match(r"^\s*<task-notification>", prompt, re.I):
         m = re.search(r"<summary>(.*?)</summary>", prompt, re.S)
         out["agentglow_notification"] = redact(m[1].strip()) if m else ""
-    elif keep_prompt and prompt_text(prompt):
-        out["agentglow_prompt"] = prompt_text(prompt)
+    elif keep_prompt and prompt_text(prompt, prompt_max):
+        out["agentglow_prompt"] = prompt_text(prompt, prompt_max)
     return out
 
 

@@ -455,3 +455,157 @@ def test_ws_auth_and_privacy_gates():
     with c.websocket_connect("/v1/ws", headers={"Authorization": f"Bearer {tok}"}) as ws:
         snap = ws.receive_json()
         assert [s["session_id"] for s in snap["sessions"]] == [A] and snap["sessions"][0]["last_message"] is None
+
+
+# ------------------------------------------------------------------ message history (chat threads)
+
+
+def chat(r, t, sid=A, prompt="fix the barge-in bug, my key is " + PROMPT_SECRET, reply=None):
+    r.send(t, "UserPromptSubmit", sid, prompt=prompt)
+    r.send(t + 100, "PreToolUse", sid)
+    r.send(t + 300, "PostToolUse", sid)
+    r.send(t + 500, "Stop", sid, **({"last_assistant_message": reply} if reply is not None else {}))
+
+
+def test_messages_capture_full_text_redacted_in_order():
+    r = Rig()
+    r.hub = Hub(capture_prompts=True, done_ms=3000)
+    chat(r, 0)
+    chat(r, 10_000, prompt="now run the tests\n\n```sh\nmake test\n```", reply="Done.\n\n- 12 passed\n- 0 failed")
+    msgs = [r.hub.feed.public_message(m) for m in r.hub.feed.history(A)]
+    assert [(m["role"], m["at"]) for m in msgs] == [("user", T0), ("assistant", T0 + 500), ("user", T0 + 10_000),
+                                                   ("assistant", T0 + 10_500)]
+    assert msgs[0]["text"].startswith("fix the barge-in bug") and PROMPT_SECRET not in msgs[0]["text"]
+    assert "[redacted]" in msgs[0]["text"]
+    assert msgs[1]["text"].startswith("Fixed the barge-in bug.\n\nAll 12 tests pass.")  # line breaks kept
+    assert FINAL_SECRET not in msgs[1]["text"]
+    assert msgs[2]["text"] == "now run the tests\n\n```sh\nmake test\n```"
+    assert set(msgs[0]) == {"id", "session_id", "host", "role", "text", "at"}
+    assert msgs[0]["id"] == f"{r.hub.feed.epoch}-m1" and msgs[0]["host"] == r.hub.feed.host
+
+
+def test_messages_skip_notifications_subagents_and_repeated_replies():
+    r = Rig()
+    r.hub = Hub(capture_prompts=True, done_ms=3000)
+    chat(r, 0)
+    r.send(1000, "UserPromptSubmit", prompt="<task-notification><summary>Agent done</summary></task-notification>")
+    r.send(1100, "SubagentStop")  # a subagent's reply is not the conversation
+    r.send(1200, "Stop")  # the same final again
+    r.send(1300, "Stop", last_assistant_message="  ")
+    assert [m["role"] for m in r.hub.feed.history(A)] == ["user", "assistant"]
+    r.send(1400, "SubagentStop", agent_id=None, last_assistant_message="Main agent reply")
+    assert r.hub.feed.history(A)[-1]["text"] == "Main agent reply"
+
+
+def test_messages_cap_per_message_and_per_session():
+    from agentglow.scrub import MESSAGE_MAX
+
+    r = Rig()
+    r.hub = Hub(capture_prompts=True, done_ms=3000)
+    r.hub.feed.max_messages = 5
+    long = "x" * 2000 + "\n" + "word " * 10_000
+    r.send(0, "UserPromptSubmit", prompt=long)
+    m = r.hub.feed.history(A)[0]
+    assert len(m["text"]) == MESSAGE_MAX and "\n" in m["text"] and m["text"].endswith("…")
+    for i in range(6):
+        chat(r, 1000 * (i + 1), prompt=f"p{i}", reply=f"r{i}")
+    assert [m["text"] for m in r.hub.feed.history(A)] == ["r3", "p4", "r4", "p5", "r5"]
+    r.send(100_000, "SessionEnd")
+    r.tick(100_000 + 10 * 60_000)
+    assert r.hub.feed.history(A) == [] and A not in r.hub.feed.messages  # dropped with the session
+
+
+def test_message_gates():
+    # nothing: no messages; finals only: replies but never prompts; prompt capture: both
+    for kw, roles in (({}, []), ({"capture_finals": True}, ["assistant"]),
+                      ({"capture_prompts": True}, ["user", "assistant"])):
+        r = Rig()
+        r.hub = Hub(done_ms=3000, **kw)
+        chat(r, 0)
+        assert [m["role"] for m in r.hub.feed.history(A)] == roles, kw
+        blob = json.dumps([list(q) for q in r.hub.feed.messages.values()])
+        assert ("barge-in bug, my key" in blob) == bool(kw.get("capture_prompts"))
+        assert PROMPT_SECRET not in blob and FINAL_SECRET not in blob
+
+
+def test_http_messages_api_after_and_gates():
+    c = TestClient(create_app(capture_prompts=True))
+    for name in ("UserPromptSubmit", "Stop"):
+        c.post("/v1/claude-code", json=hook(name))
+    out = c.get(f"/v1/sessions/{A}/messages").json()
+    assert out["version"] == 1 and out["session_id"] == A and out["hidden"] is False
+    assert out["capture"] == {"prompts": True, "finals": True}
+    assert [m["role"] for m in out["messages"]] == ["user", "assistant"]
+    after = c.get(f"/v1/sessions/{A}/messages", params={"after": out["messages"][0]["id"]}).json()["messages"]
+    assert [m["role"] for m in after] == ["assistant"]
+    assert len(c.get(f"/v1/sessions/{A}/messages", params={"after": "old-m1"}).json()["messages"]) == 2
+    assert c.get(f"/v1/sessions/{B}/messages").status_code == 404
+    assert c.get("/live/health").json()["prompts"] is True
+    # capture off: the session is there, no messages
+    c = TestClient(create_app())
+    drive(c)
+    out = c.get(f"/v1/sessions/{A}/messages").json()
+    assert out["messages"] == [] and out["capture"] == {"prompts": False, "finals": False} and out["hidden"] is False
+    # with an ingest key: only callers sending it
+    key = "feed-test-key"
+    c = TestClient(create_app(capture_finals=True, ingest_key=key))
+    drive(c, headers={"x-api-key": key})
+    out = c.get(f"/v1/sessions/{A}/messages").json()
+    assert out["messages"] == [] and out["hidden"] is True
+    out = c.get(f"/v1/sessions/{A}/messages", headers={"x-api-key": key}).json()
+    assert [m["role"] for m in out["messages"]] == ["assistant"] and out["hidden"] is False
+    # secret mode: scoped like the session list
+    secret = "feed-secret"
+    c = TestClient(create_app(secret=secret, capture_finals=True))
+    drive(c, A, scope="alice")
+    drive(c, B, scope="bob")
+    assert c.get(f"/v1/sessions/{A}/messages").status_code == 401
+    alice = {"Authorization": f"Bearer {make_token(secret, scope='alice')}"}
+    assert c.get(f"/v1/sessions/{A}/messages", headers=alice).json()["messages"]
+    assert c.get(f"/v1/sessions/{B}/messages", headers=alice).status_code == 404
+
+
+def test_ws_message_frames_live_and_resume():
+    hub = Hub(capture_prompts=True, done_ms=3000)
+    c = TestClient(create_app(hub=hub))
+    r = Rig()
+    r.hub = hub
+    r.send(0, "UserPromptSubmit", prompt="first")
+    seen_t = hub.feed.event_id(hub.feed.transitions[-1])
+    seen_m = hub.feed.message_id(hub.feed.history(A)[-1])
+    r.send(500, "Stop", last_assistant_message="reply one")  # missed while away
+    with c.websocket_connect("/v1/ws") as ws:
+        assert ws.receive_json()["type"] == "sessions"
+        ws.send_json({"type": "resume", "after": seen_t, "messages_after": seen_m})
+        got = ws.receive_json()
+        assert (got["type"], got["role"], got["text"]) == ("message", "assistant", "reply one")
+        assert set(got) == {"type", "id", "session_id", "host", "role", "text", "at"}
+        assert ws.receive_json()["type"] == "resumed"
+        c.post("/v1/claude-code", json=hook("UserPromptSubmit", prompt="second **bold**"))  # still working: no transition
+        live = ws.receive_json()
+        assert (live["type"], live["role"], live["text"], live["session_id"]) == ("message", "user", "second **bold**", A)
+        assert live["id"] == hub.feed.message_id(hub.feed.history(A)[-1])
+
+
+def test_ws_and_sse_message_frames_need_the_key():
+    key = "feed-test-key"
+    c = TestClient(create_app(capture_finals=True, ingest_key=key))
+    with c.websocket_connect("/v1/ws") as anon, c.websocket_connect("/v1/ws", headers={"x-api-key": key}) as ws:
+        anon.receive_json()
+        ws.receive_json()
+        c.post("/v1/claude-code", json=hook("UserPromptSubmit"), headers={"x-api-key": key})
+        c.post("/v1/claude-code", json=hook("Stop"), headers={"x-api-key": key})
+        c.post("/v1/claude-code", json=hook("SessionEnd"), headers={"x-api-key": key})
+        anon_types = [anon.receive_json()["type"] for _ in range(2)]  # working, ended: no message in between
+        assert anon_types == ["transition", "transition"]
+        types = [ws.receive_json()["type"] for _ in range(3)]
+        assert types == ["transition", "message", "transition"]
+
+
+def test_sse_stream_carries_message_frames_without_ids(server):
+    base, hub = server
+    threading.Timer(0.3, lambda: httpx.post(f"{base}/v1/claude-code", json=hook("Stop", B, last_assistant_message="hi"))).start()
+    ids, data = read_until(f"{base}/v1/sessions/stream", {}, 2)
+    msg = next(d for d in data if d.get("type") == "message")
+    assert (msg["role"], msg["text"], msg["session_id"]) == ("assistant", "hi", B)
+    assert len(ids) == 1  # only the transition carries an SSE id

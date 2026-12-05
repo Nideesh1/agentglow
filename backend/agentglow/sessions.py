@@ -14,6 +14,13 @@ Session  {session_id, host, title, cwd_name, state, since, last_message, needs}
   since         int        epoch ms of the last state change
   last_message  str|null   last assistant reply, redacted, one line, max 500 (null unless final capture + allowed)
   needs         str|null   notification text while state == needs_you (redacted, max 200)
+Message  {id, session_id, host, role, text, at}
+  id            str        "<epoch>-m<seq>": resume after it (GET .../messages?after=, WS `resume` `messages_after`)
+  role          str        "user" (a UserPromptSubmit prompt: typed, or sent by a bridge such as `claude --resume <id>`)
+                           or "assistant" (the main agent's final reply: Stop / StopFailure / SubagentStop without an
+                           agent_id)
+  text          str        full text, secrets redacted, line breaks kept (markdown), max scrub.MESSAGE_MAX chars
+  at            int        epoch ms
 Transition {id, session_id, host, title, cwd_name, from, to, at, last_message?, needs?}
   id            str        "<epoch>-<seq>": resume after it (WS `resume`, SSE Last-Event-ID); same server instance only
   from / to     str|null / str   previous state (null: first seen) / new state
@@ -34,10 +41,15 @@ States (`STATES`):
 - `failed`: StopFailure (an API error ended the turn), at once.
 - `ended`: SessionEnd. Kept for ENDED_KEEP_MS, then dropped.
 
-Privacy: no prompt is ever read here (payloads arrive scrubbed without prompts). The assistant's final text
-(`last_message`) is kept only when `capture_finals` is on (AGENTGLOW_CAPTURE_FINALS=1 or AGENTGLOW_CAPTURE_PROMPTS=1,
-see cli.py), redacted and shortened (`scrub.final_text`); the server further strips it from responses to callers
-without the ingest key when one is configured. Notification text is Claude Code's own wording, redacted and capped.
+Message history: the last MAX_MESSAGES messages per session, in memory, dropped with the session.
+
+Privacy: payloads arrive scrubbed (`scrub.scrub_hook`); the prompt is in them (`agentglow_prompt`) only with prompt
+capture on (`capture_prompts`, AGENTGLOW_CAPTURE_PROMPTS=1 on a loopback bind, see cli.py) and only then becomes a user
+message. The assistant's final text (`last_message`, assistant messages) is kept only when `capture_finals` is on
+(AGENTGLOW_CAPTURE_FINALS=1 or AGENTGLOW_CAPTURE_PROMPTS=1, see cli.py): `last_message` redacted and shortened
+(`scrub.final_text`), messages redacted in full (`scrub.message_text`). The server further strips both from responses
+to callers without the ingest key when one is configured. Notification text is Claude Code's own wording, redacted and
+capped.
 """
 from __future__ import annotations
 
@@ -50,7 +62,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .claude_code import NEEDS_TYPES
-from .scrub import decision_text, final_text, session_title
+from .scrub import decision_text, final_text, message_text, session_title
 
 VERSION = 1
 STATES = ("working", "done", "needs_you", "failed", "idle", "ended")
@@ -62,6 +74,7 @@ MAX_SESSIONS = 64
 MAX_TRANSITIONS = 1000  # replay buffer of the stream
 ENDED_KEEP_MS = 10 * 60_000  # an ended session stays listed this long
 FORGET_MS = 24 * 3600_000  # a session with no hook this long is dropped from the list
+MAX_MESSAGES = 200  # message history kept per session
 
 
 def done_ms_from_env() -> int:
@@ -104,6 +117,11 @@ def session_shape(s: _S, host: str, finals: bool) -> dict:
             "needs": s.needs if s.state == "needs_you" else None}
 
 
+def message_shape(m: dict, event_id: str) -> dict:
+    """The wire shape of one stored message (see the module docstring): no seq / scope / run_id."""
+    return {"id": event_id, **{k: m[k] for k in ("session_id", "host", "role", "text", "at")}}
+
+
 def transition_shape(t: dict, event_id: str, finals: bool) -> dict:
     """The wire shape of one stored transition (see the module docstring): no seq / scope / run_id."""
     out = {"id": event_id, **{k: t[k] for k in ("session_id", "host", "title", "cwd_name", "from", "to", "at")}}
@@ -121,8 +139,10 @@ class FeedSub:
 
 class SessionFeed:
     def __init__(self, capture_finals: bool = False, done_ms: int | None = None, idle_ms: int = 10 * 60_000,
-                 max_sessions: int = MAX_SESSIONS) -> None:
+                 max_sessions: int = MAX_SESSIONS, capture_prompts: bool = False,
+                 max_messages: int = MAX_MESSAGES) -> None:
         self.capture_finals = capture_finals
+        self.capture_prompts = capture_prompts
         self.host = hostname()
         self.done_ms = done_ms if done_ms is not None else done_ms_from_env()
         self.idle_ms = idle_ms
@@ -132,6 +152,9 @@ class SessionFeed:
         self.epoch = format(time.time_ns(), "x")
         self.seq = 0
         self.subs: set[FeedSub] = set()
+        self.max_messages = max_messages
+        self.messages: dict[str, deque[dict]] = {}  # session id -> its last max_messages messages
+        self.mseq = 0
 
     # ------------------------------------------------------------------ input
     def hook(self, p: dict, now: int, scope: str | None = None, info: Callable[[str], tuple] | None = None) -> None:
@@ -147,7 +170,8 @@ class SessionFeed:
                 return
             s = self.sessions[sid] = _S(sid, "", now, now, now)
             while len(self.sessions) > self.max_sessions:
-                self.sessions.popitem(last=False)
+                old, _ = self.sessions.popitem(last=False)
+                self.messages.pop(old, None)
         self.sessions.move_to_end(sid)
         s.last = now
         if scope:
@@ -155,6 +179,7 @@ class SessionFeed:
         if p.get("cwd"):
             s.cwd_name = session_title(os.path.basename(str(p["cwd"]).rstrip("/\\")))
         self._info(s, info)
+        self._message(s, ev, p, now)
 
         if ev in ACTIVITY:
             s.act = now
@@ -197,6 +222,7 @@ class SessionFeed:
         for sid, s in list(self.sessions.items()):
             if s.state == "ended" and now - s.since >= ENDED_KEEP_MS or now - s.last >= FORGET_MS:
                 del self.sessions[sid]
+                self.messages.pop(sid, None)
                 continue
             self._info(s, info)
             if s.state == "working" and s.stopped and now - s.act >= self.done_ms and not self._bg_busy(s, info):
@@ -208,6 +234,35 @@ class SessionFeed:
     def list(self, match: Callable[[_S], bool] = lambda s: True, finals: bool = True) -> dict:
         return {"version": VERSION, "host": self.host,
                 "sessions": [session_shape(s, self.host, finals) for s in reversed(self.sessions.values()) if match(s)]}
+
+    @property
+    def captures(self) -> bool:
+        """Any message text is kept at all (user prompts and / or assistant replies)."""
+        return self.capture_finals or self.capture_prompts
+
+    def session(self, sid: str) -> _S | None:
+        return self.sessions.get(sid)
+
+    def message_after(self, mid: str) -> int:
+        """Message seq of an id from this server instance ("<epoch>-m<seq>"), else 0 (= from the start)."""
+        epoch, _, seq = (mid or "").partition("-m")
+        return int(seq) if epoch == self.epoch and seq.isdigit() else 0
+
+    def history(self, sid: str, after: int = 0) -> list[dict]:
+        """Stored messages of one session with seq > `after`, oldest first."""
+        return [m for m in self.messages.get(sid, ()) if m["seq"] > after]
+
+    def messages_since(self, after: int) -> list[dict]:
+        """Stored messages of every session with seq > `after`, in order (a WebSocket resume)."""
+        if not after:
+            return []
+        return sorted((m for q in self.messages.values() for m in q if m["seq"] > after), key=lambda m: m["seq"])
+
+    def message_id(self, m: dict) -> str:
+        return f"{self.epoch}-m{m['seq']}"
+
+    def public_message(self, m: dict) -> dict:
+        return message_shape(m, self.message_id(m))
 
     def first_seq(self) -> int:
         """Oldest seq still replayable (a resume from before it misses transitions)."""
@@ -244,6 +299,36 @@ class SessionFeed:
         if run_id:
             s.run_id = run_id
 
+    def _message(self, s: _S, ev: str, p: dict, now: int) -> None:
+        """A user prompt (prompt capture) or a main-agent final reply (final capture) -> one stored message."""
+        if ev == "UserPromptSubmit":
+            if not self.capture_prompts:
+                return
+            role, text = "user", message_text(p.get("agentglow_prompt"))  # absent for <task-notification> prompts
+        elif ev in ("Stop", "StopFailure", "SubagentStop") and not p.get("agent_id"):
+            if not self.capture_finals:
+                return
+            role, text = "assistant", message_text(p.get("last_assistant_message"))
+        else:
+            return
+        if not text:
+            return
+        q = self.messages.setdefault(s.id, deque(maxlen=self.max_messages))
+        if q and q[-1]["role"] == role == "assistant" and q[-1]["text"] == text:
+            return  # the same reply again (a Stop repeated after a background report): one message
+        self.mseq += 1
+        m = {"type": "message", "seq": self.mseq, "session_id": s.id, "host": self.host, "role": role, "text": text,
+             "at": now, "scope": s.scope, "run_id": s.run_id}
+        q.append(m)
+        self._publish(m)
+
+    def _publish(self, item: dict) -> None:
+        for sub in list(self.subs):
+            try:
+                sub.queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass  # slow consumer: drop (it can re-read GET /v1/sessions and .../messages)
+
     def _final(self, s: _S, p: dict) -> None:
         if self.capture_finals:
             text = final_text(p.get("last_assistant_message"))
@@ -278,8 +363,4 @@ class SessionFeed:
              "last_message": s.last_message if state in ("done", "failed") else None,
              "needs": s.needs if state == "needs_you" else None}
         self.transitions.append(t)
-        for sub in list(self.subs):
-            try:
-                sub.queue.put_nowait(t)
-            except asyncio.QueueFull:
-                pass  # slow consumer: drop (it can re-read GET /v1/sessions)
+        self._publish(t)
