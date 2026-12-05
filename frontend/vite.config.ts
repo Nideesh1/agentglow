@@ -12,14 +12,14 @@ const THEMES = ["neural", "constellation", "orbit", "atom", "flow", "bubblechamb
 const target = process.env.AGENTGLOW_URL ?? "http://localhost:8100";
 const demoOut = fileURLToPath(new URL("./demo-dist", import.meta.url));
 
-/** GitHub Pages has no rewrites: serve the SPA shell at every theme path (200) and as 404.html (anything else). */
+/** GitHub Pages has no rewrites: serve the SPA shell at every theme path and /sessions (200) and as 404.html. */
 function pagesShell(): Plugin {
   return {
     name: "agentglow-pages-shell",
     apply: "build",
     closeBundle() {
       const index = join(demoOut, "index.html");
-      for (const t of THEMES) {
+      for (const t of [...THEMES, "sessions"]) {
         mkdirSync(join(demoOut, t), { recursive: true });
         copyFileSync(index, join(demoOut, t, "index.html"));
       }

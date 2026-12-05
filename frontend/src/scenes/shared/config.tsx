@@ -51,6 +51,17 @@ export function configFromUrl(): SceneConfig {
   };
 }
 
+/** Who/what a connection is for: sent as headers on every /live/* and /v1/sessions* request (never in a URL). */
+export type Auth = Pick<SceneConfig, "scope" | "run" | "token">;
+
+export function authHeaders(a: Auth): Record<string, string> {
+  const h: Record<string, string> = {};
+  if (a.token) h.authorization = `Bearer ${a.token}`;
+  if (a.scope) h["x-agentglow-scope"] = a.scope;
+  if (a.run) h["x-agentglow-run"] = a.run;
+  return h;
+}
+
 const Ctx = createContext<SceneConfig | null>(null);
 export const SceneConfigProvider = Ctx.Provider;
 

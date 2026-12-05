@@ -1,8 +1,9 @@
 // The Sessions panel reducer (src/scenes/shared/sessions.ts, plain TS without TS-only syntax: Node strips the types):
-// snapshot, transitions, resume, sorting and filters.
+// snapshot, transitions, resume, sorting and filters, chat threads; and the markdown subset of the thread view.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { feedWsUrl, initialSessions, relTime, sessionKey, sessionsReducer, sessionTitle, sortSessions, visibleSessions } from "../../src/scenes/shared/sessions.ts";
+import { feedWsUrl, initialSessions, mergeMessages, messageSeq, relTime, sessionKey, sessionsReducer, sessionTitle, sortSessions, threadOf, THREAD_MAX, visibleSessions } from "../../src/scenes/shared/sessions.ts";
+import { parseInline, parseMarkdown, safeHref } from "../../src/scenes/shared/markdown.ts";
 
 const T = 1_800_000_000_000;
 const sess = (id, state, since, extra = {}) => ({ session_id: id, host: "mac", title: null, cwd_name: id.toUpperCase(), state, since, last_message: null, needs: null, ...extra });
@@ -82,4 +83,75 @@ test("helpers: title fallback, relative time, WebSocket URL", () => {
   assert.equal(feedWsUrl("", { protocol: "https:", host: "x.io" }), "wss://x.io/v1/ws");
   assert.equal(feedWsUrl("http://localhost:8100", { protocol: "https:", host: "x.io" }), "ws://localhost:8100/v1/ws");
   assert.equal(feedWsUrl("https://a.b/glow", { protocol: "http:", host: "x" }), "wss://a.b/glow/v1/ws");
+});
+
+// ---- chat threads (the /sessions page): message frames, history answers, reconnects
+const msg = (seq, sid, role, text, at, host = "mac") => ({ type: "message", id: `e1-m${seq}`, session_id: sid, host, role, text, at });
+const hist = (sid, messages, extra = {}) => ({ type: "history", version: 1, session_id: sid, host: "mac", messages: messages.map(({ type, ...m }) => m), capture: { prompts: true, finals: true }, hidden: false, ...extra });
+
+test("message frames build a thread per session, in order, without duplicates", () => {
+  let st = run(initialSessions(), [snap([sess("a", "working", T), sess("b", "done", T)]), 1]);
+  st = run(st, [msg(1, "a", "user", "fix the bug", T + 1), 2], [msg(2, "b", "assistant", "done", T + 2), 3], [msg(3, "a", "assistant", "**Fixed.**", T + 3), 4]);
+  assert.deepEqual(threadOf(st, "mac", "a").messages.map((m) => [m.role, m.text]), [["user", "fix the bug"], ["assistant", "**Fixed.**"]]);
+  assert.equal(threadOf(st, "mac", "b").messages.length, 1);
+  assert.equal(threadOf(st, "mac", "a").loaded, false);
+  assert.equal(st.lastMsgId, "e1-m3");
+  const again = run(st, [msg(3, "a", "assistant", "**Fixed.**", T + 3), 5]);
+  assert.equal(threadOf(again, "mac", "a").messages, threadOf(st, "mac", "a").messages); // a replayed frame changes nothing
+  assert.deepEqual(threadOf(st, "mac", "zzz"), { messages: [], loaded: false, hidden: false });
+  assert.equal(run(st, [{ type: "message", id: "x", session_id: "a", role: "system", text: "no" }, 6]), st);
+});
+
+test("history merges with live frames, marks the thread loaded and records capture", () => {
+  let st = run(initialSessions(), [snap([sess("a", "working", T)]), 1], [msg(3, "a", "user", "third", T + 30), 2]);
+  st = run(st, [hist("a", [msg(1, "a", "user", "first", T + 10), msg(2, "a", "assistant", "second", T + 20), msg(3, "a", "user", "third", T + 30)], { capture: { prompts: false, finals: true } }), 3]);
+  const t = threadOf(st, "mac", "a");
+  assert.deepEqual(t.messages.map((m) => m.text), ["first", "second", "third"]);
+  assert.equal(t.loaded, true);
+  assert.deepEqual(st.capture, { prompts: false, finals: true });
+  st = run(st, [hist("a", [], { hidden: true }), 4]);
+  assert.equal(threadOf(st, "mac", "a").hidden, true);
+  assert.equal(threadOf(st, "mac", "a").messages.length, 3); // kept what it had
+});
+
+test("threads keep the newest THREAD_MAX messages and leave with their session; snapshots are counted", () => {
+  let st = run(initialSessions(), [snap([sess("a", "working", T)]), 1]);
+  const many = Array.from({ length: THREAD_MAX + 5 }, (_, i) => msg(i + 1, "a", i % 2 ? "assistant" : "user", `m${i}`, T + i));
+  st = run(st, [hist("a", many), 2]);
+  const t = threadOf(st, "mac", "a").messages;
+  assert.equal(t.length, THREAD_MAX);
+  assert.equal(t[0].text, "m5");
+  assert.equal(st.snapshots, 1);
+  st = run(st, [snap([sess("a", "done", T + 1)]), 3]);
+  assert.equal(st.snapshots, 2); // a reconnect: the open thread re-reads its history
+  assert.equal(threadOf(st, "mac", "a").messages.length, THREAD_MAX);
+  st = run(st, [snap([]), 4]);
+  assert.deepEqual(st.threads, {});
+});
+
+test("mergeMessages sorts late arrivals by time, then id", () => {
+  const a = [msg(1, "a", "user", "1", T), msg(3, "a", "user", "3", T + 30)].map(({ type, ...m }) => m);
+  const out = mergeMessages(a, [msg(2, "a", "assistant", "2", T + 20)].map(({ type, ...m }) => m));
+  assert.deepEqual(out.map((m) => m.text), ["1", "2", "3"]);
+  assert.equal(messageSeq("abc-m42"), 42);
+  assert.equal(messageSeq("abc-42"), 0);
+});
+
+// ---- markdown subset (markdown.ts): parsed as data, never HTML
+test("markdown: code fences, lists, inline marks and safe links only", () => {
+  const b = parseMarkdown("# Title\n\nSome **bold** and `code` and *em*.\nline two\n\n```ts\nconst x = 1 < 2;\n```\n\n- one\n- [two](https://example.com)\n\n1. a\n2. b\n\n> quoted\n\n---\n[bad](javascript:alert) <script>x</script>");
+  assert.deepEqual(b.map((x) => x.t), ["h", "p", "code", "list", "list", "quote", "hr", "p"]);
+  assert.deepEqual(b[2], { t: "code", lang: "ts", v: "const x = 1 < 2;" });
+  const p = b[1].c;
+  assert.deepEqual(p.map((x) => x.t), ["text", "strong", "text", "code", "text", "em", "text", "br", "text"]);
+  assert.deepEqual(b[3].items[1], [{ t: "link", href: "https://example.com", c: [{ t: "text", v: "two" }] }]);
+  assert.equal(b[4].ordered, true);
+  const last = b[7].c;
+  assert.ok(last.every((x) => x.t === "text")); // the javascript: link and the tag stay plain text
+  assert.equal(last.map((x) => x.v).join(""), "[bad](javascript:alert) <script>x</script>");
+  assert.equal(safeHref("javascript:alert(1)"), null);
+  assert.equal(safeHref("mailto:a@b.c"), "mailto:a@b.c");
+  assert.deepEqual(parseInline("see https://x.io/a."), [{ t: "text", v: "see " }, { t: "link", href: "https://x.io/a", c: [{ t: "text", v: "https://x.io/a" }] }, { t: "text", v: "." }]);
+  assert.deepEqual(parseMarkdown("```\nunclosed\nblock"), [{ t: "code", lang: "", v: "unclosed\nblock" }]);
+  assert.deepEqual(parseInline("snake_case_name stays"), [{ t: "text", v: "snake_case_name stays" }]);
 });

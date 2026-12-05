@@ -1,10 +1,12 @@
 /**
- * Sessions panel state: the session feed (docs/SPEC.md "Session feed", backend `sessions.py`) folded into rows.
- * Pure and dependency-free (no DOM, no React, no TS-only syntax beyond types: unit-tested from cli/test with Node's
- * type stripping). The panel (SessionPanel.tsx) owns the connection; this module only reduces its messages.
+ * Sessions page state: the session feed (docs/SPEC.md "Session feed", backend `sessions.py`) folded into rows and
+ * per-session chat threads. Pure and dependency-free (no DOM, no React, no TS-only syntax beyond types: unit-tested
+ * from cli/test with Node's type stripping). sessionFeed.ts owns the connection; this module only reduces its messages.
  *
  * Messages: a `sessions` snapshot (the truth: replaces every row), `transition`s (one state change each; one older
- * than the row's `since` is a late replay and only advances the resume id), `resumed` after a `{type: "resume"}`.
+ * than the row's `since` is a late replay and only advances the resume id), `resumed` after a `{type: "resume"}`,
+ * `message`s (one chat message each: appended to its session's thread, deduplicated by id) and `history` (a
+ * `GET /v1/sessions/{id}/messages` answer: merged into the thread, which then counts as loaded).
  */
 
 export const SESSION_STATES = ["working", "done", "needs_you", "failed", "idle", "ended"] as const;
@@ -36,6 +38,31 @@ export type Transition = {
   needs?: string;
 };
 
+/** One chat message (sessions.py `message_shape`): a user prompt or the assistant's final reply. */
+export type ChatMessage = {
+  id: string;
+  session_id: string;
+  host: string;
+  role: "user" | "assistant";
+  text: string;
+  at: number;
+};
+
+/** A session's thread as this viewer has it. */
+export type Thread = {
+  messages: ChatMessage[];
+  /** a history answer arrived (else only live messages since the page opened) */
+  loaded: boolean;
+  /** capture is on, but the server keeps the text from this viewer (no ingest key) */
+  hidden: boolean;
+};
+
+/** What the server keeps (from a history answer; null: not known yet). */
+export type Capture = { prompts: boolean | null; finals: boolean | null };
+
+/** Messages kept per thread (the server keeps the same number per session). */
+export const THREAD_MAX = 200;
+
 /** A row: the session plus when this viewer last saw it change (0: never; drives the change highlight). */
 export type SessionRow = Session & { changedAt: number };
 
@@ -49,13 +76,30 @@ export type SessionsState = {
   status: FeedStatus;
   /** false after a resume the server could not fully replay (server restarted, or older than its buffer) */
   complete: boolean;
+  /** chat threads by sessionKey */
+  threads: Record<string, Thread>;
+  /** the newest message id seen live: sent as `messages_after` in a resume */
+  lastMsgId: string;
+  /** snapshots received: a new one after the first means a reconnect (the open thread re-reads its history) */
+  snapshots: number;
+  capture: Capture;
 };
 
 export type SessionsAction =
   | { type: "message"; msg: unknown; now: number }
   | { type: "status"; status: FeedStatus };
 
-export const initialSessions = (): SessionsState => ({ host: null, rows: {}, lastId: "", status: "connecting", complete: true });
+export const initialSessions = (): SessionsState => ({
+  host: null,
+  rows: {},
+  lastId: "",
+  status: "connecting",
+  complete: true,
+  threads: {},
+  lastMsgId: "",
+  snapshots: 0,
+  capture: { prompts: null, finals: null },
+});
 
 /** Row key: a hub pooling several machines keys sessions by (host, session_id). */
 export const sessionKey = (host: string, sessionId: string) => `${host}\u0000${sessionId}`;
@@ -93,8 +137,63 @@ function snapshot(st: SessionsState, msg: Record<string, unknown>, now: number):
     const changed = !old || old.state !== s.state || old.since !== s.since || old.last_message !== s.last_message;
     rows[k] = { ...s, changedAt: first ? 0 : changed ? now : old.changedAt };
   }
-  return { ...st, host, rows };
+  // threads of sessions the server dropped go with them
+  const threads: Record<string, Thread> = {};
+  for (const k of Object.keys(st.threads)) if (rows[k]) threads[k] = st.threads[k];
+  return { ...st, host, rows, threads, snapshots: st.snapshots + 1 };
 }
+
+/** "<epoch>-m<seq>" -> seq (0 when not a message id) */
+export const messageSeq = (id: string) => {
+  const m = /-m(\d+)$/.exec(id);
+  return m ? Number(m[1]) : 0;
+};
+
+function toMessage(o: unknown, host: string): ChatMessage | null {
+  if (!o || typeof o !== "object") return null;
+  const m = o as Record<string, unknown>;
+  if (typeof m.id !== "string" || typeof m.session_id !== "string" || typeof m.text !== "string") return null;
+  if (m.role !== "user" && m.role !== "assistant") return null;
+  return { id: m.id, session_id: m.session_id, host: str(m.host) ?? host, role: m.role, text: m.text, at: typeof m.at === "number" ? m.at : 0 };
+}
+
+const byTime = (a: ChatMessage, b: ChatMessage) => a.at - b.at || messageSeq(a.id) - messageSeq(b.id);
+
+/** Thread `old` plus `add`, deduplicated by id, oldest first, at most THREAD_MAX. */
+export function mergeMessages(old: ChatMessage[], add: ChatMessage[]): ChatMessage[] {
+  if (!add.length) return old;
+  const seen = new Set(old.map((m) => m.id));
+  const fresh = add.filter((m) => !seen.has(m.id) && (seen.add(m.id), true));
+  if (!fresh.length) return old;
+  const last = old[old.length - 1];
+  const all = last && fresh.every((m) => byTime(last, m) <= 0) ? [...old, ...fresh] : [...old, ...fresh].sort(byTime);
+  return all.length > THREAD_MAX ? all.slice(all.length - THREAD_MAX) : all;
+}
+
+const emptyThread = (): Thread => ({ messages: [], loaded: false, hidden: false });
+
+function message(st: SessionsState, o: Record<string, unknown>): SessionsState {
+  const m = toMessage(o, st.host ?? "");
+  if (!m) return st;
+  const k = sessionKey(m.host, m.session_id);
+  const t = st.threads[k] ?? emptyThread();
+  const messages = mergeMessages(t.messages, [m]);
+  return { ...st, lastMsgId: m.id, threads: messages === t.messages ? st.threads : { ...st.threads, [k]: { ...t, messages } } };
+}
+
+function history(st: SessionsState, o: Record<string, unknown>): SessionsState {
+  if (typeof o.session_id !== "string") return st;
+  const host = str(o.host) ?? st.host ?? "";
+  const list = (Array.isArray(o.messages) ? o.messages : []).map((x) => toMessage(x, host)).filter((x): x is ChatMessage => !!x);
+  const k = sessionKey(host, o.session_id);
+  const t = st.threads[k] ?? emptyThread();
+  const cap = o.capture && typeof o.capture === "object" ? (o.capture as Record<string, unknown>) : null;
+  const capture = cap ? { prompts: cap.prompts === true, finals: cap.finals === true } : st.capture;
+  return { ...st, capture, threads: { ...st.threads, [k]: { messages: mergeMessages(t.messages, list), loaded: true, hidden: o.hidden === true } } };
+}
+
+/** The thread of a session ("empty, not loaded" when none yet). */
+export const threadOf = (st: SessionsState, host: string, sessionId: string): Thread => st.threads[sessionKey(host, sessionId)] ?? emptyThread();
 
 function transition(st: SessionsState, t: Record<string, unknown>, now: number): SessionsState {
   if (typeof t.session_id !== "string" || !isState(t.to)) return st;
@@ -132,6 +231,10 @@ export function sessionsReducer(st: SessionsState, a: SessionsAction): SessionsS
       return transition(st, msg, a.now);
     case "resumed":
       return { ...st, complete: msg.complete !== false };
+    case "message":
+      return message(st, msg);
+    case "history":
+      return history(st, msg);
     default:
       return st; // error / unknown: the panel keeps what it has
   }
