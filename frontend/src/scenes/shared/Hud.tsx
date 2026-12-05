@@ -11,6 +11,7 @@ import { haloHover } from "./kit/HighVolume";
 import { fmtMs, gaugeText, jobStateText, metricText } from "./prims";
 import { PrimDetail } from "./PrimPanel";
 import { ThemePicker } from "./ThemePicker";
+import { SessionPanel, useSessionFeed } from "./SessionPanel";
 import { ResourceDetail, ServiceDetail } from "./ResourcePanel";
 import { clearSearch, cycleSearch, enterSearch, focusHit, setSearch, useSearch, search, type HitKind } from "./search";
 import { STALE_TEXT, useClearedAt, viewClearedAt, dismissRun, dismissedRuns, idleText, isDismissed, isIdle, undismissRuns, decisionText, getInstance, jobText, haltedNow, isStale, kindBadge, providerBadge, whyBadge, haloLatency, haloText, HALO_CATS, HALO_COLORS, hvActive, isDeny, isDone, isLive, orderText, routeSlots, selectInstance, selectResource, stepChips, TYPE_COLOR, useWorld, waitLabel, waitSeconds, world, DB_PREFIX, serverLabel, hasRealMcp, isRealMcp, type Instance, type Run, type WorldEvent } from "./world";
@@ -182,9 +183,9 @@ export function Hud(props: { title: string; subtitle: string; selected?: string 
 }
 
 
-type Tab = "agents" | "events" | "selected";
-const TABS: Tab[] = ["agents", "events", "selected"];
-const TAB_LABEL: Record<Tab, string> = { agents: "Agents", events: "Events", selected: "Selected" };
+type Tab = "agents" | "events" | "sessions" | "selected";
+const TABS: Tab[] = ["agents", "events", "sessions", "selected"];
+const TAB_LABEL: Record<Tab, string> = { agents: "Agents", events: "Events", sessions: "Sessions", selected: "Selected" };
 /** below this container width the sidebar starts as the icon rail and the top bar keeps only two stat chips */
 const SMALL_PX = 720;
 const STORE_KEY = "agentglow.hud.sidebar";
@@ -215,6 +216,8 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
   const canRun = useRunAvailable();
   const canApprove = useApproveAvailable();
   const w = useWorld();
+  const live = w.mode === "live" && !w.unauthorized;
+  const [feed, feedInfo] = useSessionFeed(live);
   const drawerId = useDrawer();
   const lastDec = w.ticker.find((e): e is Extract<WorldEvent, { type: "decision" }> => e.type === "decision");
   const halt = haltedNow();
@@ -342,7 +345,11 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
   const qs = embedded ? "" : location.search;
   const sel = getInstance(w.selected);
   const selRes = w.selectedRes;
-  const badge: Record<Tab, string> = { agents: alive.length ? `${alive.length}` : "", events: unseen ? (unseen >= 60 ? "60+" : `${unseen}`) : "", selected: sel || selRes ? "1" : "" };
+  const needsYou = Object.values(feed.rows).filter((r) => r.state === "needs_you").length;
+  const badge: Record<Tab, string> = { agents: alive.length ? `${alive.length}` : "", events: unseen ? (unseen >= 60 ? "60+" : `${unseen}`) : "", sessions: needsYou ? `${needsYou}` : "", selected: sel || selRes ? "1" : "" };
+  // Sessions (the Claude Code session feed) needs a live server: no tab in the simulator / static demo
+  const tabs = live ? TABS : TABS.filter((t) => t !== "sessions");
+  const tab: Tab = tabs.includes(side.tab) ? side.tab : "agents";
   closeRef.current = sel || selRes ? close : null;
 
   return (
@@ -466,8 +473,8 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
             <button className="hs-collapse" onClick={() => update({ ...side, collapsed: false })} aria-label="Expand sidebar" title="Expand sidebar">
               «
             </button>
-            {TABS.map((t) => (
-              <button key={t} className={`hs-icon${side.tab === t ? " on" : ""}`} onClick={() => open(t)} aria-label={`${TAB_LABEL[t]}${badge[t] ? ` (${badge[t]})` : ""}`} title={TAB_LABEL[t]}>
+            {tabs.map((t) => (
+              <button key={t} className={`hs-icon${tab === t ? " on" : ""}${t === "sessions" && badge[t] ? " is-needs" : ""}`} onClick={() => open(t)} aria-label={`${TAB_LABEL[t]}${badge[t] ? ` (${badge[t]})` : ""}`} title={TAB_LABEL[t]}>
                 <TabIcon tab={t} />
                 {badge[t] && <em>{t === "selected" ? "" : badge[t]}</em>}
               </button>
@@ -475,10 +482,10 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
           </nav>
         ) : (
           <div className="hs-head" role="tablist" aria-label="Sidebar">
-            {TABS.map((t) => (
-              <button key={t} role="tab" aria-selected={side.tab === t} className={side.tab === t ? "on" : ""} onClick={() => open(t)}>
+            {tabs.map((t) => (
+              <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => open(t)} title={t === "sessions" && badge[t] ? `${badge[t]} session(s) need you` : undefined}>
                 {TAB_LABEL[t]}
-                {badge[t] && t !== "selected" && <em>{badge[t]}</em>}
+                {badge[t] && t !== "selected" && <em className={t === "sessions" ? "is-needs" : undefined}>{badge[t]}</em>}
               </button>
             ))}
             <button className="hs-collapse" onClick={() => update({ ...side, collapsed: true })} aria-label="Collapse sidebar" title="Collapse sidebar">
@@ -487,13 +494,18 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
           </div>
         )}
         {/* panels stay mounted (filters + scroll survive tab switches); only the active one is shown */}
-        <div className="hs-body" hidden={side.collapsed || side.tab !== "agents"}>
+        <div className="hs-body" hidden={side.collapsed || tab !== "agents"}>
           <AgentList />
         </div>
-        <div className="hs-body" hidden={side.collapsed || side.tab !== "events"}>
+        <div className="hs-body" hidden={side.collapsed || tab !== "events"}>
           <EventLog />
         </div>
-        <div className="hs-body" hidden={side.collapsed || side.tab !== "selected"}>
+        {live && (
+          <div className="hs-body" hidden={side.collapsed || tab !== "sessions"}>
+            <SessionPanel st={feed} info={feedInfo} />
+          </div>
+        )}
+        <div className="hs-body" hidden={side.collapsed || tab !== "selected"}>
           {selRes ? (
             <ResourceDetail sel={selRes} onClose={close} />
           ) : sel ? (
@@ -529,6 +541,15 @@ function TabIcon({ tab }: { tab: Tab }) {
         <circle cx="11.5" cy="6.5" r="1.8" />
         <circle cx="6.5" cy="11.5" r="1.8" />
         <path d="M6.8 6.3l3 0.6M5.4 7.2l0.7 2.4" />
+      </svg>
+    );
+  if (tab === "sessions")
+    return (
+      <svg {...p}>
+        <rect x="1.8" y="2.5" width="12.4" height="4" rx="2" />
+        <rect x="1.8" y="9.5" width="12.4" height="4" rx="2" />
+        <circle cx="4.3" cy="4.5" r="0.7" fill="currentColor" />
+        <circle cx="4.3" cy="11.5" r="0.7" fill="currentColor" />
       </svg>
     );
   if (tab === "events")

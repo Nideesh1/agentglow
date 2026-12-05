@@ -12,7 +12,7 @@ backend services. Using AgentGlow in another project is a different job: see the
 | `backend/tests/` | pytest; `fixtures/` real captured spans, `golden.py` + `test_backend_regression.py` pin agent-only output |
 | `frontend/src/` | `AgentScene.tsx` (library entry), `index.ts` (exports), `themes.ts` (the 7 themes), `main.tsx` + `Gallery.tsx` (standalone app), `node.ts` (`agentglow/node`), `pulse.ts` (`agentglow/pulse`) |
 | `frontend/src/scenes/<theme>/` | one folder per theme: `neural`, `constellation`, `orbit`, `atom`, `flow`, `bubblechamber`, `fireworks` |
-| `frontend/src/scenes/shared/` | `world.ts` (WorldEvent type + the reducer `apply()`), `prims.ts`, `sse.ts`, `sim*.ts` (simulators), `Hud.tsx`, `PrimPanel.tsx`, `kit/` (shared scene kit: layout, fit, labels, overlays; `kit/PORTING.md`) |
+| `frontend/src/scenes/shared/` | `world.ts` (WorldEvent type + the reducer `apply()`), `prims.ts`, `sse.ts`, `sim*.ts` (simulators), `Hud.tsx`, `PrimPanel.tsx`, `SessionPanel.tsx` + `sessions.ts` (HUD Sessions tab), `kit/` (shared scene kit: layout, fit, labels, overlays; `kit/PORTING.md`) |
 | `frontend/cli/` | npm bin `agentglow` (Claude Code setup, server start via uv); `lib/` (settings merge, server, uv, autostart), `test/` (node:test) |
 | `examples/` | `claude-code`, `quickstart`, `langgraph`, `openai-agents`, `custom-loop`, `deepagents-hatchet` (demo stack), `fastapi-faststream`, `node-proxy`, `react-embed` |
 | `plugin/` | Claude Code plugin (hooks, ensure-server script, `/agentglow:open`, a copy of the skill); `.claude-plugin/marketplace.json` at the root lists it |

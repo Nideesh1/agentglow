@@ -61,6 +61,9 @@ Use the plugin or `npx agentglow setup`, not both for hooks (setup detects the p
 which plugins cannot set; without it LLM pulses show 0 tokens). Details: [examples/claude-code](examples/claude-code#claude-code-plugin).
 Prefer asking Claude? Say *"show my agents in 3D"*: the plugin includes the [agentglow skill](skills/agentglow), or
 install the skill alone ([Using AgentGlow with Claude Code / AI agents](#using-agentglow-with-claude-code--ai-agents)).
+Every Claude Code session is also listed in the HUD's **Sessions** tab (working / done / needs you / failed / idle /
+ended, with its last reply when `AGENTGLOW_CAPTURE_FINALS=1`), fed by the session feed (`/v1/ws`, `GET /v1/sessions`;
+[docs/SPEC.md "Session feed"](docs/SPEC.md#session-feed-backend-sessionspy)).
 
 ### 2. Python agents (LangChain, LangGraph, deepagents, OpenAI Agents SDK, Hatchet)
 ```bash

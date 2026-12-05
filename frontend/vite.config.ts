@@ -40,7 +40,7 @@ export default defineConfig(({ mode }) => {
       emptyOutDir: true,
       chunkSizeWarningLimit: 1500,
     },
-    // dev: same-origin /live/* → agentglow server
-    server: { proxy: { "/live": { target, changeOrigin: true } } },
+    // dev: same-origin /live/* and /v1/* (session feed, incl. the /v1/ws WebSocket) → agentglow server
+    server: { proxy: { "/live": { target, changeOrigin: true }, "/v1": { target, changeOrigin: true, ws: true } } },
   };
 });

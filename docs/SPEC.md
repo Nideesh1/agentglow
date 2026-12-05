@@ -679,6 +679,17 @@ or on any bind with an ingest key; when an ingest key is configured only callers
 `/live/health` reports `"finals": true|false`. Not used: `~/.claude/jobs/<id>/state.json` (documented by Claude Code
 as agent-view state that is not a stable interface).
 
+**UI: the HUD "Sessions" tab** (`frontend/src/scenes/shared/SessionPanel.tsx`, reducer `sessions.ts`), live mode only
+(not the simulator). One row per session: title (else `cwd_name`), host chip, state pill with the time since the last
+change, the last message on one line; `needs_you` rows are amber, show the `needs` text, and count on the tab. Sorted
+needs_you, working, then most recent change; "hide ended / idle" filters (kept per browser). A click expands the full
+last message, the timestamps, folder, host and id, and "Show in scene" when the session's agent is drawn (its runs are
+`<session_id>:<n>`). Transitions update rows in place with a short glow. Transport: `/v1/ws` (on a reconnect the
+snapshot, then `resume` after the last transition id); a viewer with a token, scope or run reads `GET /v1/sessions` +
+`/v1/sessions/stream` instead (a browser WebSocket cannot send those headers; Last-Event-ID resumes it). When no
+session has a `last_message` the tab says why: capture off (health `finals: false`), or kept from viewers without the
+ingest key.
+
 ## Privacy
 One scrub (`backend/agentglow/scrub.py`) runs at the Hub ingestion boundary for every path (`/v1/live`, `/v1/traces`
 JSON + protobuf, `/v1/events`, `/v1/claude-code`; the hooks adapter also scrubs each payload before building spans):
