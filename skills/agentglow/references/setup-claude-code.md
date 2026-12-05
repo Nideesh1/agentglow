@@ -15,7 +15,7 @@ npx agentglow@latest setup
 What it does (all reversible with `npx agentglow remove`):
 - backs up `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) to `settings.json.agentglow-backup-<time>`;
 - adds async `"type": "http"` hooks for SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure,
-  SubagentStart, SubagentStop, Stop, StopFailure and SessionEnd, each with `"headers": {"x-api-key": "$AGENTGLOW_API_KEY"}`;
+  SubagentStart, SubagentStop, Stop, StopFailure, Notification and SessionEnd, each with `"headers": {"x-api-key": "$AGENTGLOW_API_KEY"}`;
 - adds the traces env (token counts, see below) without overwriting values the user already set;
 - adds a `SessionStart` command hook that starts the server if it is not running;
 - on macOS / Linux registers a login item (launchd / `systemd --user`) so the server starts at login and restarts on
@@ -101,8 +101,22 @@ hook URL.
 | any tool / `mcp__<server>__<tool>` | a tool event / an MCP call to `<server>` |
 | `Skill` tool | a `skill:<name>` ring on the agent |
 | Stop | the run's final text |
+| a permission prompt / MCP question (Notification hook) | the agent waits ("needs you") until the next hook |
 
 Good first prompt: "Launch 3 Explore subagents in parallel to summarize this repo". Open the view before the run.
+
+## Session status feed
+
+For a voice assistant, a menu bar or a script that only needs "which session is done / needs me":
+connect a WebSocket to `/v1/ws`: it sends `{"type": "sessions", "version": 1, "host", "sessions": [{session_id, host,
+title, cwd_name, state, since, last_message, needs}]}`, then `{"type": "transition", id, session_id, host, title,
+cwd_name, from, to, at, last_message?, needs?}` per change; send `{"type": "resume", "after": <id>}` after a reconnect
+to get missed ones. `GET /v1/sessions` = the snapshot over HTTP, `GET /v1/sessions/stream` = transitions as SSE. `state`: `working`, `done` (Stop, then
+`AGENTGLOW_DONE_AFTER_S` = 3 s of quiet, never while a background task still runs), `needs_you` (a permission prompt
+or MCP question; `needs` = Claude Code's text), `failed` (StopFailure), `idle`, `ended`. `last_message` (the last
+reply, redacted, one line, max 500) stays `null` unless the server runs with `AGENTGLOW_CAPTURE_FINALS=1` (export it
+before `npx agentglow setup` / `start`; loopback, or an ingest key that callers must send). Same viewer auth as
+`/live/stream`. Contract: docs/SPEC.md "Session feed".
 
 ## Privacy
 

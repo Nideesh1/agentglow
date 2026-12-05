@@ -95,7 +95,8 @@ image: `backend/Dockerfile`.
 | `POST /v1/claude-code` | Claude Code HTTP hooks |
 | `POST /live/topology` | `{server, resources: [{name, kind}]}` = `register_mcp` |
 | `GET /live/stream` | SSE world events (what the UI reads) |
-| `GET /live/health` | `{ok, version, ui, run, approve, auth, ingest_auth, prompts, ...}` |
+| `GET /v1/ws` (WebSocket), `GET /v1/sessions`, `GET /v1/sessions/stream` | Claude Code session status feed (setup-claude-code.md) |
+| `GET /live/health` | `{ok, version, ui, run, approve, auth, ingest_auth, prompts, finals, ...}` |
 | `GET /live/graph` | FalkorDB graph sample when `--falkor` is set, else an empty graph |
 | `GET /live/run`, `POST /live/run` `{topic, scope?, workflow?}` | with `AGENTGLOW_RUN_WEBHOOK`: the HUD's workflow picker and "Run agents" button |
 | `POST /live/approve` `{run_id, agent_id?, step?, approve, note?}` | with `AGENTGLOW_APPROVE_WEBHOOK`: the HUD's Approve / Reject on waiting agents |

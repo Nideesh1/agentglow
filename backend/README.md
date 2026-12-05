@@ -123,11 +123,34 @@ agentglow serve [--host 0.0.0.0] [--port 8100] [--falkor redis://localhost:6379/
 | `GET /live/stream` | SSE world events; new viewers get MCP topology + runs still in progress |
 | `GET /live/graph` | graph sample for the scenes from FalkorDB (`--falkor` / `AGENTGLOW_FALKOR_URL`), else an empty graph |
 | `POST /v1/claude-code` | Claude Code HTTP hooks → its main agent + subagents in 3D (see `examples/claude-code`) |
-| `GET /live/health` | `{ok, version, ui, run, approve, auth, ingest_auth, prompts}` (+ counts for a valid viewer) |
+| `GET /v1/ws`, `GET /v1/sessions` | Claude Code session status feed (below; `/v1/sessions/stream` = SSE fallback) |
+| `GET /live/health` | `{ok, version, ui, run, approve, auth, ingest_auth, prompts, finals}` (+ counts for a valid viewer) |
 | `POST /live/run` `{topic, scope?, workflow?}` | optional: forwards to `AGENTGLOW_RUN_WEBHOOK` (your trigger endpoint) and returns its JSON, e.g. `{run_id}`; health reports `run: true` and the UI shows "▶ Run agents" only when it is set. `GET /live/run` proxies the webhook's `GET` (`{workflows: [{id, label, topic}]}`) for the HUD's workflow picker |
 | `POST /live/approve` `{run_id, agent_id?, step?, approve, note?}` | optional: forwards a human's approve / reject of an open wait to `AGENTGLOW_APPROVE_WEBHOOK`; health reports `approve: true` and the HUD shows Approve / Reject on agents waiting on a human only when it is set (docs/SPEC.md) |
 
 Embed in your own React app: `npm i agentglow` → `<AgentScene theme="neural" source="http://localhost:8100" />`.
+
+## Claude Code session status feed
+
+One plain status per Claude Code session, for a voice assistant or a menu bar ("AI Watch: done.", "Kalshi: needs
+you."), from the same hooks as the 3D view:
+
+```python
+import json, websockets                                   # any WebSocket client
+async with websockets.connect("ws://localhost:8100/v1/ws") as ws:
+    snap = json.loads(await ws.recv())                    # {"type": "sessions", "version": 1, "host", "sessions": [...]}
+    await ws.send(json.dumps({"type": "resume", "after": last_id}))   # optional: transitions missed while away
+    async for msg in ws:                                  # {"type": "transition", "id", "session_id", "host", "title",
+        m = json.loads(msg)                               #  "cwd_name", "from", "to", "at", "last_message"?, "needs"?}
+```
+Each session: `{session_id, host, title, cwd_name, state, since, last_message, needs}` (`GET /v1/sessions` gives the
+same snapshot over HTTP; `host` = `AGENTGLOW_HOSTNAME`, else the hostname).
+`state`: `working`, `done` (Stop, then 3 s quiet (`AGENTGLOW_DONE_AFTER_S`) with no background task still running),
+`needs_you` (a permission prompt or MCP question; `needs` = Claude Code's text), `failed` (StopFailure), `idle`,
+`ended`. Transitions are state changes only; `{"type": "resume", "after": <id>}` replays the ones you missed.
+`last_message` (the last reply, redacted, one line, max 500 chars) is `null` unless the server runs with
+`AGENTGLOW_CAPTURE_FINALS=1` (replies only, never prompts) on `127.0.0.1`, or with an ingest key (then only callers
+sending `x-api-key` get it). Contract: docs/SPEC.md "Session feed".
 
 ## Show each user only their agents
 

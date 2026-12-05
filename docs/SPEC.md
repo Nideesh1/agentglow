@@ -56,6 +56,8 @@ Optional React embed: `npm i agentglow` → `<AgentScene theme="neural" source="
     "kind"?, "peers"?: [co-touched names]}], "ts"}`, LRU-bounded to 600 names (`AGENTGLOW_GRAPH_TOUCHED`), filtered
     by the viewer's scope / run (the last run that touched each name). It lights nothing; the viewer rebuilds its
     dynamic graph nodes from it (below).
+  - `GET /v1/ws` (WebSocket), `GET /v1/sessions`, `GET /v1/sessions/stream` - Claude Code session status feed (see
+    "Session feed").
   - `POST /live/topology` - `{server, resources:[{name, kind}]}` → `mcp_register` (also `agentglow.register_mcp(...)`).
   - `GET /live/graph` - optional graph sample `{nodes:[{id,name,kind}],links:[{source,target}]}`; FalkorDB provider when `AGENTGLOW_FALKOR_URL`/`--falkor` set (graph name = the URL path, else `AGENTGLOW_FALKOR_GRAPH`, default `demo`), else an empty graph `{nodes: [], links: []}` → UI uses its built-in sample.
     Dynamic nodes (every theme, `frontend/src/scenes/shared/graphDyn.ts`): the sample is the first 220 nodes, so in a big
@@ -117,7 +119,7 @@ buffer, in order, once), so a scoped run never leaks to other scopes. Ingestion 
   `Authorization: Bearer <token>` (401 if missing, invalid or expired; never accepted in a query param). The filter
   comes only from the token. A scope/run header or `?run=` that contradicts the token is 403; it may only narrow a
   dimension the token leaves open (an admin token plus `X-AgentGlow-Scope` = view as that scope).
-  `/live/health` without a token returns liveness only (`ok, version, ui, run, approve, auth, ingest_auth, prompts`); with a token, counts for
+  `/live/health` without a token returns liveness only (`ok, version, ui, run, approve, auth, ingest_auth, prompts, finals`); with a token, counts for
   that filter (`buffered`, `open_runs` (agent runs; the long-lived backend `services` run is not counted), plus
   `scope`/`run_id`); a bad token is 401.
 - `/live/stream` is plain `text/event-stream` over GET: works with `fetch()` + a stream reader (headers), and with
@@ -610,6 +612,73 @@ resource stats under backend nodes (`2/4 busy · wait 12ms`, `hit 82%`, `RTF 0.2
 elapsed, turns, gauges, outcome), Stages & progress, Job (state history), Gates / capacity / lifecycle / metrics,
 Events. HUD: `rejected N` (amber).
 
+## Session feed (backend `sessions.py`)
+A plain status per Claude Code session for voice assistants, menu bars and scripts ("AI Watch: done.", "Kalshi:
+needs you."). Built from the same hooks as the scene (`POST /v1/claude-code`), so it needs no extra setup beyond the
+hooks (the `Notification` hook gives `needs_you`). Version 1; additive changes only within `/v1`. The shapes below
+are built in one place, `backend/agentglow/sessions.py` (`session_shape`, `transition_shape`; its docstring is the
+schema); a hub pooling several machines will key sessions by (`host`, `session_id`).
+
+**WebSocket `GET /v1/ws`** (the consumer path). JSON text messages:
+- server -> client, on connect: `{"type": "sessions", "version": 1, "host", "sessions": [Session]}`, then
+  `{"type": "transition", ...Transition}` for each state change.
+- client -> server `{"type": "resume", "after": "<transition id>"}`: the transitions after it that this connection
+  has not had yet (the last 1000, same server instance), then `{"type": "resumed", "count", "complete"}`; `complete`
+  false = the id is from another server instance or older than the buffer (some may be missing: the snapshot is the
+  truth). A reconnecting consumer reads the snapshot, then resumes from its last id to hear the "done" it missed.
+- client -> server `{"type": "send", "session_id", "text"}`: reserved for delivering a message to a session; for now
+  answered `{"type": "error", "reason": "not_supported_yet", "request": "send"}`. Anything else: `{"type": "error",
+  "reason": "bad_message"}`.
+- Auth: the same as the HTTP endpoints below (headers on the upgrade request); a rejected viewer is closed with code
+  1008 before the handshake completes.
+
+`GET /v1/sessions` -> `{"version": 1, "host", "sessions": [Session]}` is the same snapshot over HTTP, most recently
+active first. Session:
+
+| Field | |
+|---|---|
+| `session_id` | Claude Code session id |
+| `host` | the machine's name: `AGENTGLOW_HOSTNAME`, else the OS hostname (not `AGENTGLOW_HOST`, the bind address) |
+| `title` | the session title (/rename name, else Claude Code's auto title; scrubbed, max 60), `null` until known |
+| `cwd_name` | basename of the session's working directory, `null` if unknown |
+| `state` | `working`, `done`, `needs_you`, `failed`, `idle` or `ended` |
+| `since` | epoch ms of the last state change |
+| `last_message` | the main agent's last reply (Stop / StopFailure `last_assistant_message`): secrets redacted, whitespace collapsed to one line, max 500 chars; `null` unless final capture is on and the caller may see it (below) |
+| `needs` | when `needs_you`: the notification text (Claude Code's wording, e.g. "Claude needs your permission to use Bash"; redacted, max 200), else `null` |
+
+Transition: `{id, session_id, host, title, cwd_name, from, to, at, last_message?, needs?}`: `id` = `<epoch>-<seq>`
+(resume after it), `from` is `null` for a session's first state, `at` epoch ms, `last_message` on transitions to
+`done` / `failed` when allowed, `needs` on transitions to `needs_you`.
+
+`GET /v1/sessions/stream` - the same transitions as SSE (`id:` line = the transition id, `data:` = the Transition), for
+curl / EventSource; a reconnect with `Last-Event-ID` from the same server instance gets the ones it missed, a fresh
+connection gets no history. Keepalive 15 s. Prefer the WebSocket.
+
+States:
+- `working`: a prompt, tool call or subagent start since the last settle.
+- `done`: after Stop, no prompt / tool / subagent activity (a SubagentStop also restarts the window) for
+  `AGENTGLOW_DONE_AFTER_S` seconds (default 3), and no background task of the session still running: Stop's
+  `background_tasks` entries not in a finished status (any type: subagent, shell, monitor, ...); when Stop has no such
+  list, the session's open subagents. A turn that stops and continues within the window (a Stop hook continuing, a
+  background agent reporting back) never emits `done`. A done session stays done on Claude Code's 60 s `idle_prompt`.
+- `needs_you`: a `Notification` with `notification_type` `permission_prompt` (Claude Code sends it after the prompt
+  waited about 6 s), `elicitation_dialog`, `elicitation_url_dialog` or `agent_needs_input`. Left on the session's next
+  activity, Stop or prompt. The scene shows it too: a wait span `agentglow.wait` = `needs you` (title = the text) under
+  the agent it is about, ended by the session's next hook (agent `waiting`, then `thinking`).
+- `failed`: StopFailure (an API error ended the turn), at once; `last_message` is Claude Code's error text.
+- `idle`: just started (SessionStart), interrupted (an `idle_prompt` while working: Esc fires no Stop), or working with
+  no hook for `AGENTGLOW_SESSION_IDLE_MIN` (terminal closed without SessionEnd, or one very long tool call).
+- `ended`: SessionEnd; listed for 10 more minutes. Sessions with no hook for 24 h are dropped; at most 64 are kept.
+
+Auth and privacy: all three endpoints use the viewer auth of `/live/stream` (with `AGENTGLOW_SECRET` a Bearer token; its
+scope / run restrict the sessions: hook URL `?scope=`). Prompts are never read by the feed. `last_message` is kept
+only with final capture: `AGENTGLOW_CAPTURE_FINALS=1` (the assistant's replies only, never prompts) or
+`AGENTGLOW_CAPTURE_PROMPTS=1` (implies it). `agentglow serve` honours `AGENTGLOW_CAPTURE_FINALS` on a loopback bind,
+or on any bind with an ingest key; when an ingest key is configured only callers sending it (`x-api-key` or
+`Authorization: Bearer`) get `last_message`, others get `null`. Off: the text is not kept in memory at all.
+`/live/health` reports `"finals": true|false`. Not used: `~/.claude/jobs/<id>/state.json` (documented by Claude Code
+as agent-view state that is not a stable interface).
+
 ## Privacy
 One scrub (`backend/agentglow/scrub.py`) runs at the Hub ingestion boundary for every path (`/v1/live`, `/v1/traces`
 JSON + protobuf, `/v1/events`, `/v1/claude-code`; the hooks adapter also scrubs each payload before building spans):
@@ -637,6 +706,9 @@ JSON + protobuf, `/v1/events`, `/v1/claude-code`; the hooks adapter also scrubs 
   on the session's main agent; each main Stop's reply follows as role `agent`. OTel `user_prompt*` /
   `gen_ai.prompt*` stay dropped either way; other agents have no prompt capture. `create_app()` never reads the env:
   only `agentglow serve` turns it on. `/live/health` reports `"prompts": true|false`.
+- Opt-in final capture (off by default): `AGENTGLOW_CAPTURE_FINALS=1` keeps each Claude Code session's last assistant
+  reply for the session feed (`last_message`, redacted, one line, max 500), never prompts; see "Session feed" for
+  where it is honoured and who gets it.
 
 ### Backend mode (`watch(app=` / `broker=` / `mcp=`)
 Allow-list first, enforced twice:

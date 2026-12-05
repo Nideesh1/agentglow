@@ -58,6 +58,10 @@ panel. Only honoured when the server listens on loopback (`127.0.0.1`, `localhos
 ignored with a startup warning. `npx agentglow status` shows `prompts: captured (local only)`; `/live/health` reports
 `"prompts": true`.
 
+Narrower: `AGENTGLOW_CAPTURE_FINALS=1` keeps only each session's last assistant reply (redacted, one line, max 500
+chars) for the session feed `GET /v1/sessions` (`last_message`), never prompts. Honoured on loopback, or with an ingest
+key (then only callers sending the key get the text). `/live/health` reports `"finals": true`.
+
 ## For Claude, when instrumenting someone's code
 
 - Prefer `watch(app=/broker=/mcp=)` defaults; reach for `privacy="standard"` or `allow=` only when the user needs a
