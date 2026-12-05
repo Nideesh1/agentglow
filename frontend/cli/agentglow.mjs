@@ -221,7 +221,8 @@ function installLoginItem(port) {
   // macOS/Linux: the supervisor runs the server in the foreground (argv, no shell); Windows keeps the shell command
   const argv = [node, script, "start", "--port", String(port)];
   const env = { PATH: loginPath({ node }), HOME: os.homedir() };
-  for (const k of ["AGENTGLOW_CACHE_DIR", "AGENTGLOW_API_KEY", "AGENTGLOW_INGEST_KEY", "AGENTGLOW_SECRET", "AGENTGLOW_PY_SPEC", "AGENTGLOW_CAPTURE_PROMPTS"]) {
+  for (const k of ["AGENTGLOW_CACHE_DIR", "AGENTGLOW_API_KEY", "AGENTGLOW_INGEST_KEY", "AGENTGLOW_SECRET", "AGENTGLOW_PY_SPEC", "AGENTGLOW_CAPTURE_PROMPTS",
+    "AGENTGLOW_CAPTURE_FINALS", "AGENTGLOW_DONE_AFTER_S"]) {
     if (process.env[k]) env[k] = process.env[k];
   }
   try {

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
@@ -337,8 +337,8 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
 
     # ---- session status feed (sessions.py, docs/SPEC.md "Session feed"): viewer auth; the assistant's final text
     # only when capture is on and, with an ingest key configured, only for callers that send it
-    def feed_access(request: Request):
-        f = viewer(request)
+    def feed_access(request: Request | WebSocket):
+        f = viewer(request)  # type: ignore[arg-type]  (a WebSocket has the same headers / query_params)
         finals = hub.feed.capture_finals and ingest_key_ok(ingest_keys, request)
 
         def ok(scope: str | None, run_id: str | None) -> bool:
@@ -348,15 +348,14 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
 
     @app.get("/v1/sessions")
     def sessions(request: Request):
-        """Current Claude Code sessions: `{version, sessions: [{session_id, title, cwd_name, state, since,
-        last_message, needs}]}`, most recently active first."""
+        """Current Claude Code sessions: `{version, host, sessions: [Session]}` (sessions.py), most recently active first."""
         ok, finals = feed_access(request)
         return hub.feed.list(lambda s: ok(s.scope, s.run_id), finals)
 
     @app.get("/v1/sessions/stream")
     async def sessions_stream(request: Request):
-        """SSE of session state transitions `{session_id, title, cwd_name, from, to, at, last_message?, needs?}`.
-        A reconnect with Last-Event-ID gets the transitions it missed (same server instance, last 1000)."""
+        """SSE of session state transitions (sessions.py Transition). A reconnect with Last-Event-ID gets the
+        transitions it missed (same server instance, last 1000). Kept for curl / EventSource; /v1/ws is the main path."""
         ok, finals = feed_access(request)
         feed = hub.feed
         sub = feed.subscribe()
@@ -380,6 +379,68 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
                 feed.unsubscribe(sub)
 
         return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.websocket("/v1/ws")
+    async def feed_ws(ws: WebSocket):
+        """Session feed over WebSocket (docs/SPEC.md "Session feed"). Server -> client: `{type: "sessions", version,
+        host, sessions: [Session]}` on connect, then `{type: "transition", ...Transition}` per state change.
+        Client -> server: `{type: "resume", after: <transition id>}` replays what it missed, then `{type: "resumed",
+        count, complete}` (complete false: another server instance or older than the buffer: rely on the snapshot);
+        `{type: "send", session_id, text}` -> `{type: "error", reason: "not_supported_yet"}` (later). Same auth and
+        privacy gates as GET /v1/sessions; a rejected viewer is closed with 1008 before accept."""
+        try:
+            ok, finals = feed_access(ws)
+        except HTTPException as e:
+            await ws.close(code=1008, reason=str(e.detail)[:120])
+            return
+        feed = hub.feed
+        sub = feed.subscribe()
+        sent: set[int] = set()  # seqs this connection already got (a resume never repeats one)
+        recv: asyncio.Future | None = None
+        nxt: asyncio.Future | None = None
+
+        async def send_t(t: dict) -> None:
+            if t["seq"] not in sent and ok(t["scope"], t["run_id"]):
+                sent.add(t["seq"])
+                await ws.send_json({"type": "transition", **feed.public(t, finals)})
+
+        try:
+            await ws.accept()
+            await ws.send_json({"type": "sessions", **feed.list(lambda s: ok(s.scope, s.run_id), finals)})
+            recv = asyncio.ensure_future(ws.receive_text())
+            nxt = asyncio.ensure_future(sub.queue.get())
+            while True:
+                done, _ = await asyncio.wait({recv, nxt}, return_when=asyncio.FIRST_COMPLETED)
+                if nxt in done:
+                    await send_t(nxt.result())
+                    nxt = asyncio.ensure_future(sub.queue.get())
+                if recv in done:
+                    raw = recv.result()
+                    recv = asyncio.ensure_future(ws.receive_text())
+                    try:
+                        msg = json.loads(raw)
+                        kind = msg.get("type") if isinstance(msg, dict) else None
+                    except ValueError:
+                        kind = None
+                    if kind == "resume":
+                        after = feed.resume_after(str(msg.get("after") or ""))
+                        missed = feed.replay(after, lambda t: True)
+                        n = len([t for t in missed if t["seq"] not in sent and ok(t["scope"], t["run_id"])])
+                        for t in missed:
+                            await send_t(t)
+                        await ws.send_json({"type": "resumed", "count": n,
+                                            "complete": bool(after) and after >= feed.first_seq() - 1})
+                    elif kind == "send":
+                        await ws.send_json({"type": "error", "reason": "not_supported_yet", "request": "send"})
+                    else:
+                        await ws.send_json({"type": "error", "reason": "bad_message"})
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            feed.unsubscribe(sub)
+            for fut in (recv, nxt):
+                if fut is not None:
+                    fut.cancel()
 
     @app.post("/live/topology")
     async def topology(body: dict, request: Request):

@@ -1,8 +1,25 @@
 """Session status feed: one plain status per Claude Code session, for voice assistants, menu bars and scripts.
 
 Fed by the same hook payloads as the 3D scene (`Hub.ingest_hook`), after the adapter has handled them, so it reuses
-the adapter's session title and live subagents. Served as `GET /v1/sessions` (current sessions) and
-`GET /v1/sessions/stream` (SSE of state transitions, Last-Event-ID replay). Contract: docs/SPEC.md "Session feed".
+the adapter's session title and live subagents. Served (server.py) as `GET /v1/ws` (WebSocket: snapshot, then
+transitions; the documented consumer path), `GET /v1/sessions` (snapshot) and `GET /v1/sessions/stream` (SSE of
+transitions). Contract: docs/SPEC.md "Session feed". This module owns the wire shapes (version VERSION), built only by
+`session_shape` / `transition_shape`; a future hub pooling several machines keys sessions by (host, session_id):
+
+Session  {session_id, host, title, cwd_name, state, since, last_message, needs}
+  host          str        machine name: AGENTGLOW_HOSTNAME, else socket.gethostname()
+  title         str|null   /rename title, else Claude Code's auto title (scrubbed, max 60)
+  cwd_name      str|null   basename of the session's working directory
+  state         str        one of STATES
+  since         int        epoch ms of the last state change
+  last_message  str|null   last assistant reply, redacted, one line, max 500 (null unless final capture + allowed)
+  needs         str|null   notification text while state == needs_you (redacted, max 200)
+Transition {id, session_id, host, title, cwd_name, from, to, at, last_message?, needs?}
+  id            str        "<epoch>-<seq>": resume after it (WS `resume`, SSE Last-Event-ID); same server instance only
+  from / to     str|null / str   previous state (null: first seen) / new state
+  at            int        epoch ms
+  last_message  str        on to == done / failed, when allowed
+  needs         str        on to == needs_you
 
 States (`STATES`):
 - `idle`: known but nothing running: just started (SessionStart), interrupted (an `idle_prompt` notification while
@@ -26,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -71,10 +89,29 @@ class _S:
     needs: str | None = None
     needs_type: str | None = None
 
-    def public(self) -> dict:
-        return {"session_id": self.id, "title": self.title or None, "cwd_name": self.cwd_name or None,
-                "state": self.state, "since": self.since, "last_message": self.last_message,
-                "needs": self.needs if self.state == "needs_you" else None}
+
+
+def hostname() -> str:
+    """This machine's name for the `host` field: AGENTGLOW_HOSTNAME, else the OS hostname (scrubbed, max 60).
+    Not AGENTGLOW_HOST, which is already `agentglow serve`'s bind address."""
+    return session_title(os.environ.get("AGENTGLOW_HOSTNAME") or socket.gethostname()) or "localhost"
+
+
+def session_shape(s: _S, host: str, finals: bool) -> dict:
+    """The wire shape of one session (see the module docstring)."""
+    return {"session_id": s.id, "host": host, "title": s.title or None, "cwd_name": s.cwd_name or None,
+            "state": s.state, "since": s.since, "last_message": s.last_message if finals else None,
+            "needs": s.needs if s.state == "needs_you" else None}
+
+
+def transition_shape(t: dict, event_id: str, finals: bool) -> dict:
+    """The wire shape of one stored transition (see the module docstring): no seq / scope / run_id."""
+    out = {"id": event_id, **{k: t[k] for k in ("session_id", "host", "title", "cwd_name", "from", "to", "at")}}
+    if finals and t.get("last_message"):
+        out["last_message"] = t["last_message"]
+    if t.get("needs"):
+        out["needs"] = t["needs"]
+    return out
 
 
 @dataclass(eq=False)
@@ -86,6 +123,7 @@ class SessionFeed:
     def __init__(self, capture_finals: bool = False, done_ms: int | None = None, idle_ms: int = 10 * 60_000,
                  max_sessions: int = MAX_SESSIONS) -> None:
         self.capture_finals = capture_finals
+        self.host = hostname()
         self.done_ms = done_ms if done_ms is not None else done_ms_from_env()
         self.idle_ms = idle_ms
         self.max_sessions = max_sessions
@@ -168,11 +206,12 @@ class SessionFeed:
 
     # ------------------------------------------------------------------ output
     def list(self, match: Callable[[_S], bool] = lambda s: True, finals: bool = True) -> dict:
-        out = [s.public() for s in reversed(self.sessions.values()) if match(s)]
-        if not finals:
-            for o in out:
-                o["last_message"] = None
-        return {"version": VERSION, "sessions": out}
+        return {"version": VERSION, "host": self.host,
+                "sessions": [session_shape(s, self.host, finals) for s in reversed(self.sessions.values()) if match(s)]}
+
+    def first_seq(self) -> int:
+        """Oldest seq still replayable (a resume from before it misses transitions)."""
+        return self.transitions[0]["seq"] if self.transitions else self.seq + 1
 
     def replay(self, after: int, match: Callable[[dict], bool] = lambda t: True) -> list[dict]:
         return [t for t in self.transitions if t["seq"] > after and match(t)] if after else []
@@ -184,15 +223,8 @@ class SessionFeed:
     def event_id(self, t: dict) -> str:
         return f"{self.epoch}-{t['seq']}"
 
-    @staticmethod
-    def public(t: dict, finals: bool = True) -> dict:
-        """A stored transition -> its wire shape (no seq / scope / run_id; last_message only when allowed)."""
-        out = {k: t[k] for k in ("session_id", "title", "cwd_name", "from", "to", "at")}
-        if finals and t.get("last_message"):
-            out["last_message"] = t["last_message"]
-        if t.get("needs"):
-            out["needs"] = t["needs"]
-        return out
+    def public(self, t: dict, finals: bool = True) -> dict:
+        return transition_shape(t, self.event_id(t), finals)
 
     def subscribe(self) -> FeedSub:
         sub = FeedSub()
@@ -241,7 +273,7 @@ class SessionFeed:
         if old == state:  # a new needs_you text while already waiting: refreshed, no transition
             return
         self.seq += 1
-        t = {"seq": self.seq, "session_id": s.id, "title": s.title or None, "cwd_name": s.cwd_name or None,
+        t = {"seq": self.seq, "session_id": s.id, "host": self.host, "title": s.title or None, "cwd_name": s.cwd_name or None,
              "from": old or None, "to": state, "at": now, "scope": s.scope, "run_id": s.run_id,
              "last_message": s.last_message if state in ("done", "failed") else None,
              "needs": s.needs if state == "needs_you" else None}

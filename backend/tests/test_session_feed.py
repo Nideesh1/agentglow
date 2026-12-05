@@ -212,7 +212,8 @@ def test_concurrent_sessions_are_independent_and_most_recent_first():
     assert by[A]["state"] == "done" and by[B]["state"] == "needs_you"
     assert by[A]["needs"] is None and by[B]["last_message"] is None
     assert [s["session_id"] for s in out["sessions"]] == [B, A]
-    assert set(out["sessions"][0]) == {"session_id", "title", "cwd_name", "state", "since", "last_message", "needs"}
+    assert set(out["sessions"][0]) == {"session_id", "host", "title", "cwd_name", "state", "since", "last_message",
+                                       "needs"}
     r.send(5000, "SessionEnd", A)
     assert r.state(A)["state"] == "ended" and r.state(B)["state"] == "needs_you"
     r.tick(5000 + 10 * 60_000)
@@ -368,7 +369,8 @@ def test_sse_stream_replays_missed_transitions(server):
         (A, "working", "done"), (B, None, "working"), (B, "working", "needs_you")]
     assert data[0]["last_message"].startswith("Fixed the barge-in bug.") and "needs" not in data[0]
     assert data[2]["needs"] == "Claude needs your permission to use Bash" and "last_message" not in data[2]
-    assert set(data[0]) == {"session_id", "title", "cwd_name", "from", "to", "at", "last_message"}
+    assert set(data[0]) == {"id", "session_id", "host", "title", "cwd_name", "from", "to", "at", "last_message"}
+    assert [d["id"] for d in data] == ids
     assert all(i.startswith(feed.epoch + "-") for i in ids)
     # resuming from the last one: nothing replayed, only the next live transition (posted on the server's loop)
     threading.Timer(0.3, lambda: httpx.post(f"{base}/v1/claude-code", json=hook("PostToolUse", B))).start()
@@ -380,3 +382,76 @@ def test_sse_stream_replays_missed_transitions(server):
     assert feed.replay(feed.resume_after(f"old-{ids[0].rpartition('-')[2]}"), lambda t: True) == []
     states = {s["session_id"]: s["state"] for s in httpx.get(f"{base}/v1/sessions").json()["sessions"]}
     assert states == {A: "done", B: "working"}
+
+
+# ------------------------------------------------------------------ WebSocket (/v1/ws)
+
+
+def test_host_field_from_env(monkeypatch):
+    monkeypatch.setenv("AGENTGLOW_HOSTNAME", "studio-mac")
+    r = Rig()
+    r.turn(0)
+    assert r.state()["host"] == "studio-mac" and r.hub.feed.transitions[-1]["host"] == "studio-mac"
+    monkeypatch.delenv("AGENTGLOW_HOSTNAME")
+    assert Rig().hub.feed.host  # the OS hostname otherwise
+
+
+def test_ws_snapshot_resume_send_and_live_transitions():
+    hub = Hub(capture_finals=True)
+    c = TestClient(create_app(hub=hub))
+    r = Rig()
+    r.hub = hub
+    r.turn(0, A)
+    seen = hub.feed.event_id(hub.feed.transitions[-1])  # the consumer's last id before it dropped
+    r.send(1000, "Stop", A)
+    r.tick(4000)
+    r.send(4100, "UserPromptSubmit", B)
+    r.send(4200, "Notification_permission", B)
+    with c.websocket_connect("/v1/ws") as ws:
+        snap = ws.receive_json()
+        assert snap["type"] == "sessions" and snap["version"] == 1 and snap["host"] == hub.feed.host
+        states = {s["session_id"]: (s["state"], s["needs"]) for s in snap["sessions"]}
+        assert states == {A: ("done", None), B: ("needs_you", "Claude needs your permission to use Bash")}
+        assert next(s for s in snap["sessions"] if s["session_id"] == A)["last_message"].startswith("Fixed")
+        ws.send_json({"type": "resume", "after": seen})
+        got = [ws.receive_json() for _ in range(4)]
+        assert [(m["type"], m.get("session_id"), m.get("to")) for m in got] == [
+            ("transition", A, "done"), ("transition", B, "working"), ("transition", B, "needs_you"),
+            ("resumed", None, None)]
+        assert got[0]["last_message"].startswith("Fixed") and got[2]["needs"].startswith("Claude needs")
+        assert got[3] == {"type": "resumed", "count": 3, "complete": True}
+        ws.send_json({"type": "resume", "after": seen})  # nothing is sent twice on one connection
+        assert ws.receive_json() == {"type": "resumed", "count": 0, "complete": True}
+        ws.send_json({"type": "resume", "after": "old-1"})  # another server instance: rely on the snapshot
+        assert ws.receive_json() == {"type": "resumed", "count": 0, "complete": False}
+        ws.send_json({"type": "send", "session_id": A, "text": "run the tests again"})
+        assert ws.receive_json() == {"type": "error", "reason": "not_supported_yet", "request": "send"}
+        ws.send_text("not json")
+        assert ws.receive_json() == {"type": "error", "reason": "bad_message"}
+        c.post("/v1/claude-code", json=hook("PostToolUse", B))  # the user answered: a live transition
+        live = ws.receive_json()
+        assert (live["type"], live["session_id"], live["from"], live["to"]) == ("transition", B, "needs_you", "working")
+        assert int(live["id"].rpartition("-")[2]) == hub.feed.seq
+
+
+def test_ws_auth_and_privacy_gates():
+    from starlette.websockets import WebSocketDisconnect
+
+    key, secret = "feed-test-key", "feed-secret"
+    c = TestClient(create_app(capture_finals=True, ingest_key=key))
+    drive(c, headers={"x-api-key": key})
+    with c.websocket_connect("/v1/ws") as ws:  # no key: states only
+        assert ws.receive_json()["sessions"][0]["last_message"] is None
+    with c.websocket_connect("/v1/ws", headers={"x-api-key": key}) as ws:
+        assert ws.receive_json()["sessions"][0]["last_message"].startswith("Fixed")
+    c = TestClient(create_app(secret=secret))
+    drive(c, A, scope="alice")
+    drive(c, B, scope="bob")
+    with pytest.raises(WebSocketDisconnect) as e:
+        with c.websocket_connect("/v1/ws") as ws:
+            ws.receive_json()
+    assert e.value.code == 1008
+    tok = make_token(secret, scope="alice")
+    with c.websocket_connect("/v1/ws", headers={"Authorization": f"Bearer {tok}"}) as ws:
+        snap = ws.receive_json()
+        assert [s["session_id"] for s in snap["sessions"]] == [A] and snap["sessions"][0]["last_message"] is None
