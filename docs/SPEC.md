@@ -700,15 +700,19 @@ as agent-view state that is not a stable interface).
 **UI: the `/sessions` page** (`frontend/src/SessionsPage.tsx`, connection `scenes/shared/sessionFeed.ts`, reducer
 `sessions.ts`, markdown `markdown.ts` + `MessageMarkdown.tsx`): a page of its own (no 3D scene; the server's SPA
 fallback serves it, the app router never treats `sessions` as a theme), linked from the gallery and from the HUD top
-bar in live mode. Left: one row per session: title (else `cwd_name`), state pill, host chip, time since the last
-change, a preview (the `needs` text, else the last message); `needs_you` rows are amber and counted in the heading and
+bar in live mode. Left: one row per session: title (else `cwd_name`), state pill, host chip (only when the list spans
+more than one host; the bar names a single host once), time since the last change, a preview (the `needs` text, else the last message); `needs_you` rows are amber and counted in the heading and
 the tab title. Sorted needs_you, working, then most recent change; "hide ended / idle" filters (kept per browser).
 Right: the selected session's conversation as a chat thread (the user's prompts and Claude's replies, markdown
 rendered as elements, never as HTML: code blocks with copy, lists, links http(s) / mailto only), timestamps and day
 separators, a "working" indicator while the last message is the user's, the `needs` text, auto-scroll while at the
-bottom (else a "new" button). The selection is the URL hash (`#<session_id>`). Phone width: the list is the page, a
+bottom (else a "new" button). Older long messages fold with "Show all" (decided when a message first renders, so a
+reply read live never folds); screen readers hear one short line per new message. The selection is the URL hash
+(`#<session_id>`); a linked session the server no longer has gets a notice instead of a silent switch. Keyboard: j / k
+(arrows, Home / End inside the list, one tab stop) move between sessions, Escape on a phone thread goes back. Phone width: the list is the page, a
 tap opens the thread with a back button (browser Back works too). Notices say why text is missing: prompt capture off,
-reply capture off, or hidden from viewers without the ingest key. Transport: `/v1/ws` (on a reconnect the snapshot,
+reply capture off, or hidden from viewers without the ingest key; while the feed is reconnecting, unreachable or
+refused, a strip above the thread says the thread is not updating. Transport: `/v1/ws` (on a reconnect the snapshot,
 then `resume` after the last transition and message ids; the open thread re-reads its history); a viewer with a
 token, scope or run reads `GET /v1/sessions` + `/v1/sessions/stream` instead (a browser WebSocket cannot send those
 headers; Last-Event-ID resumes it). The thread's history: `GET /v1/sessions/{id}/messages` on open.
