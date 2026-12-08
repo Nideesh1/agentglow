@@ -14,6 +14,7 @@
 - [Backend services](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/backend-services.md): FastAPI, FastStream, FastMCP, `watch()` arguments, job nodes
 - [Generic primitives](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/primitives.md): session, stage, progress, pool, job, gate, backlog, ...
 - [Node / Next.js](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/node.md): `agentglow/node`, `agentglow/pulse`
+- [Claude Code session feed](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/setup-claude-code.md#session-status-feed): WebSocket `/v1/ws` + `GET /v1/sessions`, working / done / needs_you per session
 - [HTTP, OTLP, auth](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/events-http.md): `/v1/events`, `/v1/traces`, ingest keys, viewer tokens, endpoints
 - [React embed](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/react-embed.md): `<AgentScene/>` props and themes
 - [Privacy](https://raw.githubusercontent.com/Nideesh1/agentglow/main/skills/agentglow/references/privacy.md): what is kept and dropped

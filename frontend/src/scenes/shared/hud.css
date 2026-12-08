@@ -52,6 +52,13 @@
 @keyframes hud-halt { 50% { background: rgba(251, 59, 92, 0.34); } }
 @media (prefers-reduced-motion: reduce) { .hud-halt { animation: none; } }
 .scene-root :focus-visible { outline: 2px solid #818cf8; outline-offset: 2px; }
+/* browser surfaces: dark native controls, thin indigo scrollbars in the HUD lists */
+.scene-root { color-scheme: dark; }
+.hud-side .ap-list, .hud-side .hs-events { scrollbar-width: thin; scrollbar-color: rgba(129, 140, 248, 0.38) transparent; }
+.hud-side ::-webkit-scrollbar { width: 6px; height: 6px; }
+.hud-side ::-webkit-scrollbar-track { background: transparent; }
+.hud-side ::-webkit-scrollbar-thumb { background: rgba(129, 140, 248, 0.32); border-radius: 999px; }
+.hud-side ::-webkit-scrollbar-thumb:hover { background: rgba(129, 140, 248, 0.55); }
 
 /* ── Right sidebar: Agents | Events | Selected tabs, collapsible to a 40px icon rail ── */
 .hud-side { top: 12px; right: 12px; bottom: 12px; width: 320px; display: flex; flex-direction: column; padding: 8px 10px 10px; font-size: 13px; box-sizing: border-box; animation: hs-in 0.18s ease-out; }
@@ -356,3 +363,6 @@
 .hud-tp-opt.is-current b::after { content: " · current"; font-weight: 500; font-size: 11px; color: #a5b4fc; }
 .hud-tp-all { border-top: 1px solid rgba(148, 163, 184, 0.14); margin-top: 4px; }
 @media (max-width: 640px) { .scene-root .hud-tp-btn { font-size: 13px; } }
+
+/* top-bar link to /sessions (the Claude Code sessions page; live mode, standalone app only) */
+.hud-sessions { text-decoration: none; }

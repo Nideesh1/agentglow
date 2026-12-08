@@ -215,6 +215,7 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
   const canRun = useRunAvailable();
   const canApprove = useApproveAvailable();
   const w = useWorld();
+  const live = w.mode === "live" && !w.unauthorized;
   const drawerId = useDrawer();
   const lastDec = w.ticker.find((e): e is Extract<WorldEvent, { type: "decision" }> => e.type === "decision");
   const halt = haltedNow();
@@ -343,6 +344,7 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
   const sel = getInstance(w.selected);
   const selRes = w.selectedRes;
   const badge: Record<Tab, string> = { agents: alive.length ? `${alive.length}` : "", events: unseen ? (unseen >= 60 ? "60+" : `${unseen}`) : "", selected: sel || selRes ? "1" : "" };
+  const tab = side.tab;
   closeRef.current = sel || selRes ? close : null;
 
   return (
@@ -380,6 +382,11 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
             </button>
             {clearable && !w.unauthorized && <ClearButton clearedAt={clearedAt} />}
             {w.mode === "live" && canRun && <RunButton />}
+            {live && !embedded && (
+              <a className="hud-clear hud-sessions" href={`${base}sessions${qs}`} title="Your Claude Code sessions as chat threads (a page of its own)">
+                Sessions
+              </a>
+            )}
             {!embedded && !(themePicker && onThemeChange) && (
               <select className="hud-theme" value={here} aria-label="Theme" onChange={(e) => (location.href = `${base}${e.target.value}${import.meta.env.VITE_DEMO === "1" && e.target.value ? "/" : ""}${qs}`)}>
                 <option value="">all themes</option>
@@ -467,7 +474,7 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
               «
             </button>
             {TABS.map((t) => (
-              <button key={t} className={`hs-icon${side.tab === t ? " on" : ""}`} onClick={() => open(t)} aria-label={`${TAB_LABEL[t]}${badge[t] ? ` (${badge[t]})` : ""}`} title={TAB_LABEL[t]}>
+              <button key={t} className={`hs-icon${tab === t ? " on" : ""}`} onClick={() => open(t)} aria-label={`${TAB_LABEL[t]}${badge[t] ? ` (${badge[t]})` : ""}`} title={TAB_LABEL[t]}>
                 <TabIcon tab={t} />
                 {badge[t] && <em>{t === "selected" ? "" : badge[t]}</em>}
               </button>
@@ -476,7 +483,7 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
         ) : (
           <div className="hs-head" role="tablist" aria-label="Sidebar">
             {TABS.map((t) => (
-              <button key={t} role="tab" aria-selected={side.tab === t} className={side.tab === t ? "on" : ""} onClick={() => open(t)}>
+              <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => open(t)}>
                 {TAB_LABEL[t]}
                 {badge[t] && t !== "selected" && <em>{badge[t]}</em>}
               </button>
@@ -487,13 +494,13 @@ function HudPanels({ title, subtitle, onClose, inset, children }: { title: strin
           </div>
         )}
         {/* panels stay mounted (filters + scroll survive tab switches); only the active one is shown */}
-        <div className="hs-body" hidden={side.collapsed || side.tab !== "agents"}>
+        <div className="hs-body" hidden={side.collapsed || tab !== "agents"}>
           <AgentList />
         </div>
-        <div className="hs-body" hidden={side.collapsed || side.tab !== "events"}>
+        <div className="hs-body" hidden={side.collapsed || tab !== "events"}>
           <EventLog />
         </div>
-        <div className="hs-body" hidden={side.collapsed || side.tab !== "selected"}>
+        <div className="hs-body" hidden={side.collapsed || tab !== "selected"}>
           {selRes ? (
             <ResourceDetail sel={selRes} onClose={close} />
           ) : sel ? (

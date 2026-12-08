@@ -22,6 +22,19 @@ export default function Gallery() {
           <span className="gal-dot" /> AgentGlow
         </h1>
         <p>Live 3D views of your agent system, driven only by OpenTelemetry. Span lifecycle = agent lifecycle. Pick a view:</p>
+        {!DEMO && (
+          <a className="gal-sessions" href={`${BASE}sessions${qs}`}>
+            <span className="gal-sessions-ico" aria-hidden>
+              <i />
+              <i />
+            </span>
+            <span>
+              <b>Sessions</b>
+              <span>Your Claude Code sessions as chat threads: your prompts and Claude's replies, live.</span>
+            </span>
+            <code>/sessions</code>
+          </a>
+        )}
       </header>
       <ul className="gal-grid">
         {THEMES.map((t, i) => (

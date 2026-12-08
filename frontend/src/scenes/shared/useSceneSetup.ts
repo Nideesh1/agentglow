@@ -24,7 +24,7 @@
  * (last one wins) and the world is reset so the old filter's runs don't linger.
  */
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { useSceneConfig, type SceneConfig } from "./config";
+import { authHeaders, useSceneConfig, type Auth, type SceneConfig } from "./config";
 import { runWorldSimulator } from "./sim";
 import { runHfSimulator } from "./simHf";
 import { createSseParser } from "./sse";
@@ -93,16 +93,7 @@ class EventGalaxy {
   }
 }
 
-/** Who/what this connection is for: sent as headers on every /live/* request. */
-type Auth = Pick<SceneConfig, "scope" | "run" | "token">;
-
-function authHeaders(a: Auth): Record<string, string> {
-  const h: Record<string, string> = {};
-  if (a.token) h.authorization = `Bearer ${a.token}`;
-  if (a.scope) h["x-agentglow-scope"] = a.scope;
-  if (a.run) h["x-agentglow-run"] = a.run;
-  return h;
-}
+export { authHeaders, type Auth };
 
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((res) => {

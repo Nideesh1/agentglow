@@ -56,6 +56,8 @@ Optional React embed: `npm i agentglow` → `<AgentScene theme="neural" source="
     "kind"?, "peers"?: [co-touched names]}], "ts"}`, LRU-bounded to 600 names (`AGENTGLOW_GRAPH_TOUCHED`), filtered
     by the viewer's scope / run (the last run that touched each name). It lights nothing; the viewer rebuilds its
     dynamic graph nodes from it (below).
+  - `GET /v1/ws` (WebSocket), `GET /v1/sessions`, `GET /v1/sessions/stream`, `GET /v1/sessions/{id}/messages`,
+    `DELETE /v1/sessions/{id}` - Claude Code session status feed and chat history (see "Session feed").
   - `POST /live/topology` - `{server, resources:[{name, kind}]}` → `mcp_register` (also `agentglow.register_mcp(...)`).
   - `GET /live/graph` - optional graph sample `{nodes:[{id,name,kind}],links:[{source,target}]}`; FalkorDB provider when `AGENTGLOW_FALKOR_URL`/`--falkor` set (graph name = the URL path, else `AGENTGLOW_FALKOR_GRAPH`, default `demo`), else an empty graph `{nodes: [], links: []}` → UI uses its built-in sample.
     Dynamic nodes (every theme, `frontend/src/scenes/shared/graphDyn.ts`): the sample is the first 220 nodes, so in a big
@@ -117,7 +119,7 @@ buffer, in order, once), so a scoped run never leaks to other scopes. Ingestion 
   `Authorization: Bearer <token>` (401 if missing, invalid or expired; never accepted in a query param). The filter
   comes only from the token. A scope/run header or `?run=` that contradicts the token is 403; it may only narrow a
   dimension the token leaves open (an admin token plus `X-AgentGlow-Scope` = view as that scope).
-  `/live/health` without a token returns liveness only (`ok, version, ui, run, approve, auth, ingest_auth, prompts`); with a token, counts for
+  `/live/health` without a token returns liveness only (`ok, version, ui, run, approve, auth, ingest_auth, prompts, finals`); with a token, counts for
   that filter (`buffered`, `open_runs` (agent runs; the long-lived backend `services` run is not counted), plus
   `scope`/`run_id`); a bad token is 401.
 - `/live/stream` is plain `text/event-stream` over GET: works with `fetch()` + a stream reader (headers), and with
@@ -610,6 +612,138 @@ resource stats under backend nodes (`2/4 busy · wait 12ms`, `hit 82%`, `RTF 0.2
 elapsed, turns, gauges, outcome), Stages & progress, Job (state history), Gates / capacity / lifecycle / metrics,
 Events. HUD: `rejected N` (amber).
 
+## Session feed (backend `sessions.py`)
+A plain status per Claude Code session for voice assistants, menu bars and scripts ("AI Watch: done.", "Kalshi:
+needs you."). Built from the same hooks as the scene (`POST /v1/claude-code`), so it needs no extra setup beyond the
+hooks (the `Notification` hook gives `needs_you`). Version 1; additive changes only within `/v1`. The shapes below
+are built in one place, `backend/agentglow/sessions.py` (`session_shape`, `transition_shape`, `message_shape`; its
+docstring is the schema); a hub pooling several machines will key sessions by (`host`, `session_id`).
+
+**WebSocket `GET /v1/ws`** (the consumer path). JSON text messages:
+- server -> client, on connect: `{"type": "sessions", "version": 1, "host", "sessions": [Session]}`, then
+  `{"type": "transition", ...Transition}` for each state change, `{"type": "removed", ...Removed}` when a session
+  leaves the list, and `{"type": "message", ...Message}` for each new chat message (only to callers allowed to see
+  message text, below).
+- client -> server `{"type": "resume", "after": "<transition id>", "messages_after"?: "<message id>"}`: the
+  transitions after it that this connection has not had yet (the last 1000, same server instance), and with
+  `messages_after` the stored messages after that id (same server instance), then `{"type": "resumed", "count",
+  "complete"}` (`count`: transitions); `complete`
+  false = the id is from another server instance or older than the buffer (some may be missing: the snapshot is the
+  truth). A reconnecting consumer reads the snapshot, then resumes from its last id to hear the "done" it missed.
+- client -> server `{"type": "send", "session_id", "text"}`: reserved for delivering a message to a session; for now
+  answered `{"type": "error", "reason": "not_supported_yet", "request": "send"}`. Anything else: `{"type": "error",
+  "reason": "bad_message"}`.
+- Auth: the same as the HTTP endpoints below (headers on the upgrade request); a rejected viewer is closed with code
+  1008 before the handshake completes.
+
+`GET /v1/sessions` -> `{"version": 1, "host", "sessions": [Session]}` is the same snapshot over HTTP, most recently
+active first. Session:
+
+| Field | |
+|---|---|
+| `session_id` | Claude Code session id |
+| `host` | the machine's name: `AGENTGLOW_HOSTNAME`, else the OS hostname (not `AGENTGLOW_HOST`, the bind address) |
+| `title` | the session title (/rename name, else Claude Code's auto title; scrubbed, max 60), `null` until known |
+| `cwd_name` | basename of the session's working directory, `null` if unknown |
+| `state` | `working`, `done`, `needs_you`, `failed`, `idle` or `ended` |
+| `since` | epoch ms of the last state change |
+| `last_message` | the main agent's last reply (Stop / StopFailure `last_assistant_message`): secrets redacted, whitespace collapsed to one line, max 500 chars; `null` unless final capture is on and the caller may see it (below) |
+| `needs` | when `needs_you`: the notification text (Claude Code's wording, e.g. "Claude needs your permission to use Bash"; redacted, max 200), else `null` |
+
+Transition: `{id, session_id, host, title, cwd_name, from, to, at, last_message?, needs?}`: `id` = `<epoch>-<seq>`
+(resume after it), `from` is `null` for a session's first state, `at` epoch ms, `last_message` on transitions to
+`done` / `failed` when allowed, `needs` on transitions to `needs_you`.
+
+Removed: `{type: "removed", id, session_id, host, title, cwd_name, from, at, reason}`: the session left the list and
+its message history is gone. `id` is from the same sequence as transitions (a `resume` replays it, an SSE reconnect
+too), `from` = its last state, `reason` = `dismissed` (`DELETE /v1/sessions/{id}`) or `expired` (ended for the grace
+period, no hook for 24 h, or evicted beyond 64 sessions). A later hook of the session lists it again (a transition
+from `null`). Consumers that only read transitions can ignore it.
+
+`DELETE /v1/sessions/{session_id}` -> `{"version": 1, "session_id", "host", "removed": true}`: removes the session
+from the list (a viewer clearing a row it does not care about); every viewer gets the `removed` frame. 404 when the
+session is unknown or outside the viewer's scope / run. Same auth as `GET /v1/sessions`.
+
+`GET /v1/sessions/stream` - the same transitions as SSE (`id:` line = the transition id, `data:` = the Transition), for
+curl / EventSource; a reconnect with `Last-Event-ID` from the same server instance gets the ones it missed, a fresh
+connection gets no history. A removal comes as `data: {"type": "removed", ...}` with its `id:` line. New messages come as `data: {"type": "message", ...Message}` without an `id:` line (the
+Last-Event-ID stays the last transition's; read missed messages with the history endpoint). Keepalive 15 s. Prefer
+the WebSocket.
+
+**Message history** (the conversation of each session, for the `/sessions` page). Message: `{id, session_id, host,
+role, text, at}`: `id` = `<epoch>-m<seq>`; `role` `user` = a UserPromptSubmit `prompt` (typed in the terminal, or sent
+by a bridge such as `claude --resume <id> --bg "text"`: stored as the hook gives it; `<task-notification>` prompts are
+not messages), `assistant` = the main agent's final reply (Stop / StopFailure / SubagentStop without `agent_id`:
+`last_assistant_message`; the same reply repeated right after itself is stored once); `text` = the full text, secrets
+redacted, line breaks kept (markdown), max 20000 chars; `at` epoch ms. The last 200 messages per session are kept in
+memory and dropped with the session.
+`GET /v1/sessions/{session_id}/messages[?after=<message id>]` -> `{"version": 1, "session_id", "host", "messages":
+[Message], "capture": {"prompts", "finals"}, "hidden"}`, oldest first; `after` (same server instance) returns only
+newer ones, an unknown id returns all. `hidden` = capture is on but this caller may not see the text (no ingest key),
+then `messages` is empty. 404 when the session is unknown or outside the viewer's scope / run.
+
+States:
+- `working`: a prompt, tool call or subagent start since the last settle.
+- `done`: after Stop, no prompt / tool / subagent activity (a SubagentStop also restarts the window) for
+  `AGENTGLOW_DONE_AFTER_S` seconds (default 3), and no background task of the session still running: Stop's
+  `background_tasks` entries not in a finished status (any type: subagent, shell, monitor, ...); when Stop has no such
+  list, the session's open subagents. A turn that stops and continues within the window (a Stop hook continuing, a
+  background agent reporting back) never emits `done`. A done session stays done on Claude Code's 60 s `idle_prompt`.
+- `needs_you`: a `Notification` with `notification_type` `permission_prompt` (Claude Code sends it after the prompt
+  waited about 6 s), `elicitation_dialog`, `elicitation_url_dialog` or `agent_needs_input`. Left on the session's next
+  activity, Stop or prompt. The scene shows it too: a wait span `agentglow.wait` = `needs you` (title = the text) under
+  the agent it is about, ended by the session's next hook (agent `waiting`, then `thinking`).
+- `failed`: StopFailure (an API error ended the turn), at once; `last_message` is Claude Code's error text.
+- `idle`: just started (SessionStart), interrupted (an `idle_prompt` while working: Esc fires no Stop), or working with
+  no hook for `AGENTGLOW_SESSION_IDLE_MIN` (terminal closed without SessionEnd, or one very long tool call).
+- `ended`: SessionEnd, or its Claude Code process is gone (liveness reaping, below); listed for
+  `AGENTGLOW_ENDED_KEEP_MIN` more minutes (default 10), then removed (a `removed` frame, `reason: "expired"`).
+  Sessions with no hook for 24 h are removed; at most 64 are kept.
+
+Liveness reaping: Claude Code writes one `~/.claude/sessions/<pid>.json` per running session (`$CLAUDE_CONFIG_DIR/
+sessions` when set) with its `sessionId` and `pid`. Every `AGENTGLOW_SESSION_REAP_S` seconds (`agentglow serve
+--session-reap-s`, default 30, 0 = off; off in `create_app()` unless `session_reap_s` is passed) the server reads those
+files (only the `.json` ones, never the `.key` files beside them) and ends each session of this host that no file with a
+live pid names and that had no hook for one interval (a just-started session may have no file yet). A session killed
+without SessionEnd, or a forked copy whose process exited, so leaves the list within about 10 minutes. The pid check is
+signal 0 (Windows: the file alone counts); a file whose `pidDomain` is not this platform counts as alive. No sessions dir
+(not a Claude Code machine) or a file that does not parse (being written): nothing is reaped that round. Only sessions
+whose `host` is this machine's are reaped, so a hub pooling several machines never ends another machine's sessions.
+`claude agents --json` lists the same sessions but costs a subprocess; it is not used.
+
+Auth and privacy: all three endpoints use the viewer auth of `/live/stream` (with `AGENTGLOW_SECRET` a Bearer token; its
+scope / run restrict the sessions: hook URL `?scope=`). User prompts become messages only with prompt capture
+(`AGENTGLOW_CAPTURE_PROMPTS=1`, honoured on a loopback bind only, see "Privacy"). `last_message` and assistant messages
+are kept only with final capture: `AGENTGLOW_CAPTURE_FINALS=1` (the assistant's replies only, never prompts) or
+`AGENTGLOW_CAPTURE_PROMPTS=1` (implies it). `agentglow serve` honours `AGENTGLOW_CAPTURE_FINALS` on a loopback bind,
+or on any bind with an ingest key; when an ingest key is configured only callers sending it (`x-api-key` or
+`Authorization: Bearer`) get `last_message` and messages (others: `null`, no message frames, `hidden: true`). Off: the
+text is not kept in memory at all. `/live/health` reports `"prompts"` and `"finals": true|false`. Not used: `~/.claude/jobs/<id>/state.json` (documented by Claude Code
+as agent-view state that is not a stable interface).
+
+**UI: the `/sessions` page** (`frontend/src/SessionsPage.tsx`, connection `scenes/shared/sessionFeed.ts`, reducer
+`sessions.ts`, markdown `markdown.ts` + `MessageMarkdown.tsx`): a page of its own (no 3D scene; the server's SPA
+fallback serves it, the app router never treats `sessions` as a theme), linked from the gallery and from the HUD top
+bar in live mode. Left: one row per session: title (else `cwd_name`; when two listed rows share a title, both show
+their short session id after it, the thread header too), state pill, host chip (only when the list spans
+more than one host; the bar names a single host once), time since the last change, a preview (the `needs` text, else the last message); `needs_you` rows are amber and counted in the heading and
+the tab title. Sorted needs_you, working, then most recent change; "hide ended / idle" filters (kept per browser). Each row has a
+dismiss button (x; Delete or Backspace on a focused row): `DELETE /v1/sessions/{id}`, the row leaves at once, focus
+and the selection move to a neighbour, and other viewers drop it from the `removed` frame.
+Right: the selected session's conversation as a chat thread (the user's prompts and Claude's replies, markdown
+rendered as elements, never as HTML: code blocks with copy, lists, links http(s) / mailto only), timestamps and day
+separators, a "working" indicator while the last message is the user's, the `needs` text, auto-scroll while at the
+bottom (else a "new" button). Older long messages fold with "Show all" (decided when a message first renders, so a
+reply read live never folds); screen readers hear one short line per new message. The selection is the URL hash
+(`#<session_id>`); a linked session the server no longer has gets a notice instead of a silent switch. Keyboard: j / k
+(arrows, Home / End inside the list, one tab stop) move between sessions, Escape on a phone thread goes back. Phone width: the list is the page, a
+tap opens the thread with a back button (browser Back works too). Notices say why text is missing: prompt capture off,
+reply capture off, or hidden from viewers without the ingest key; while the feed is reconnecting, unreachable or
+refused, a strip above the thread says the thread is not updating. Transport: `/v1/ws` (on a reconnect the snapshot,
+then `resume` after the last transition and message ids; the open thread re-reads its history); a viewer with a
+token, scope or run reads `GET /v1/sessions` + `/v1/sessions/stream` instead (a browser WebSocket cannot send those
+headers; Last-Event-ID resumes it). The thread's history: `GET /v1/sessions/{id}/messages` on open.
+
 ## Privacy
 One scrub (`backend/agentglow/scrub.py`) runs at the Hub ingestion boundary for every path (`/v1/live`, `/v1/traces`
 JSON + protobuf, `/v1/events`, `/v1/claude-code`; the hooks adapter also scrubs each payload before building spans):
@@ -637,6 +771,11 @@ JSON + protobuf, `/v1/events`, `/v1/claude-code`; the hooks adapter also scrubs 
   on the session's main agent; each main Stop's reply follows as role `agent`. OTel `user_prompt*` /
   `gen_ai.prompt*` stay dropped either way; other agents have no prompt capture. `create_app()` never reads the env:
   only `agentglow serve` turns it on. `/live/health` reports `"prompts": true|false`.
+  With prompt capture the session feed also keeps each prompt in full as a `user` message (redacted, max 20000 chars,
+  line breaks kept; "Session feed" > "Message history").
+- Opt-in final capture (off by default): `AGENTGLOW_CAPTURE_FINALS=1` keeps each Claude Code session's assistant
+  replies for the session feed (`last_message`: redacted, one line, max 500; `assistant` messages: redacted, full text
+  max 20000, the last 200 per session), never prompts; see "Session feed" for where it is honoured and who gets it.
 
 ### Backend mode (`watch(app=` / `broker=` / `mcp=`)
 Allow-list first, enforced twice:

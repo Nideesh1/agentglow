@@ -11,12 +11,13 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from . import __version__
 from .auth import TokenError, verify_token
+from .sessions import VERSION
 from .state import Filter, Hub
 
 STATIC = Path(__file__).parent / "static"
@@ -180,7 +181,8 @@ def ingest_key_ok(keys: tuple[bytes, ...], request: Request) -> bool:
 # ---------------------------------------------------------------------- app
 def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_webhook: str | None = None,
                run_transport=None, approve_webhook: str | None = None, secret: str | None = None, ingest_key: str | list[str] | None = None,
-               capture_prompts: bool = False, run_idle_min: float | None = None) -> FastAPI:
+               capture_prompts: bool = False, run_idle_min: float | None = None,
+               capture_finals: bool = False, session_reap_s: float = 0) -> FastAPI:
     """`run_webhook` (or AGENTGLOW_RUN_WEBHOOK): URL that POST /live/run forwards `{topic, scope?}` to (your trigger
     endpoint); the UI shows "Run agents" only when it is set. GET /live/run proxies `GET <webhook>` for an optional
     `{workflows: [{id, label, topic}]}` listing (the UI's workflow picker). `run_transport` is an optional httpx transport (tests).
@@ -191,12 +193,20 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     (and `?run=` on /live/stream) pick the filter.
     `ingest_key` (or AGENTGLOW_INGEST_KEY; comma-separated for rotation): POST /v1/live, /v1/traces, /v1/events,
     /v1/claude-code and /live/topology require `x-api-key: <key>` (or `Authorization: Bearer <key>`), else 401. Unset (dev): open.
-    `capture_prompts`: keep Claude Code user prompts (redacted, capped) as `chat` events. Never read from the env here:
+    `capture_prompts`: keep Claude Code user prompts (redacted, capped) as `chat` events and as `user` messages of the
+    session feed's history (GET /v1/sessions/{id}/messages). Never read from the env here:
     only `agentglow serve` turns it on (AGENTGLOW_CAPTURE_PROMPTS=1 with a loopback --host).
+    `capture_finals`: keep each Claude Code session's last assistant reply (redacted, shortened) as `last_message` in
+    the session feed (GET /v1/sessions), and its replies in full as `assistant` messages of the history. Implied by `capture_prompts`. Never read from the env here: `agentglow serve`
+    turns it on (AGENTGLOW_CAPTURE_FINALS=1 with a loopback --host or an ingest key). With an ingest key configured,
+    only callers sending it get `last_message`.
     `run_idle_min` (or AGENTGLOW_RUN_IDLE_MIN, default 30, 0 = off): an open run with no events this long that is not
-    waiting (no open wait / approval / sleep, or only ones whose `until` passed) is closed as abandoned."""
-    hub = hub or Hub(capture_prompts=capture_prompts,
-                     run_idle_ms=None if run_idle_min is None else int(max(0.0, run_idle_min) * 60_000))
+    waiting (no open wait / approval / sleep, or only ones whose `until` passed) is closed as abandoned.
+    `session_reap_s`: every this many seconds the session feed ends this host's sessions whose Claude Code process is
+    gone (~/.claude/sessions, sessions.py). 0 = off (the default here: `agentglow serve` turns it on, 30 s)."""
+    hub = hub or Hub(capture_prompts=capture_prompts, capture_finals=capture_finals or capture_prompts,
+                     run_idle_ms=None if run_idle_min is None else int(max(0.0, run_idle_min) * 60_000),
+                     session_reap_ms=int(max(0.0, session_reap_s) * 1000))
     falkor_url = falkor_url or os.environ.get("AGENTGLOW_FALKOR_URL")
     run_webhook = run_webhook or os.environ.get("AGENTGLOW_RUN_WEBHOOK") or None
     approve_webhook = approve_webhook or os.environ.get("AGENTGLOW_APPROVE_WEBHOOK") or None
@@ -330,6 +340,166 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
 
         return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    # ---- session status feed (sessions.py, docs/SPEC.md "Session feed"): viewer auth; the assistant's final text and
+    # the message history only when capture is on and, with an ingest key configured, only for callers that send it
+    def feed_access(request: Request | WebSocket):
+        """(ok(scope, run_id), finals: last_message allowed, texts: messages allowed) for this viewer."""
+        f = viewer(request)  # type: ignore[arg-type]  (a WebSocket has the same headers / query_params)
+        key = ingest_key_ok(ingest_keys, request)
+
+        def ok(scope: str | None, run_id: str | None) -> bool:
+            return f.empty or ((not f.scope or scope == f.scope) and (not f.run or run_id == f.run))
+
+        return ok, hub.feed.capture_finals and key, hub.feed.captures and key
+
+    def is_message(item: dict) -> bool:
+        return item.get("type") == "message"
+
+    @app.get("/v1/sessions")
+    def sessions(request: Request):
+        """Current Claude Code sessions: `{version, host, sessions: [Session]}` (sessions.py), most recently active first."""
+        ok, finals, _ = feed_access(request)
+        return hub.feed.list(lambda s: ok(s.scope, s.run_id), finals)
+
+    @app.delete("/v1/sessions/{session_id}")
+    def dismiss_session(session_id: str, request: Request):
+        """Remove a session from the list (and its messages): `{version, session_id, host, removed: true}`. Viewers get
+        a `removed` frame (/v1/ws, /v1/sessions/stream). A later hook of the session lists it again. 404 when the
+        session is unknown or outside the viewer's scope / run."""
+        ok, _, _ = feed_access(request)
+        feed = hub.feed
+        s = feed.session(session_id)
+        if s is None or not ok(s.scope, s.run_id):
+            raise HTTPException(404, "no such session")
+        host = s.host or feed.host
+        feed.dismiss(session_id, now_ms())
+        return {"version": VERSION, "session_id": session_id, "host": host, "removed": True}
+
+    @app.get("/v1/sessions/{session_id}/messages")
+    def session_messages(session_id: str, request: Request, after: str = ""):
+        """One session's chat history (sessions.py Message), oldest first: `{version, session_id, host, messages,
+        capture: {prompts, finals}, hidden}`. `?after=<message id>` returns only newer ones (an id from another server
+        instance returns everything). `hidden`: capture is on but this caller lacks the ingest key (no messages).
+        404 when the session is unknown or outside the viewer's scope / run."""
+        ok, _, texts = feed_access(request)
+        feed = hub.feed
+        s = feed.session(session_id)
+        if s is None or not ok(s.scope, s.run_id):
+            raise HTTPException(404, "no such session")
+        msgs = [feed.public_message(m) for m in feed.history(session_id, feed.message_after(after))] if texts else []
+        return {"version": VERSION, "session_id": session_id, "host": feed.host, "messages": msgs,
+                "capture": {"prompts": feed.capture_prompts, "finals": feed.capture_finals},
+                "hidden": feed.captures and not texts}
+
+    @app.get("/v1/sessions/stream")
+    async def sessions_stream(request: Request):
+        """SSE of session state transitions (sessions.py Transition). A reconnect with Last-Event-ID gets the
+        transitions it missed (same server instance, last 1000). Kept for curl / EventSource; /v1/ws is the main path.
+        A session leaving the list comes as a frame with `type: "removed"` (it has an id like a transition).
+        New messages arrive as `data: {type: "message", ...Message}` without an SSE id (Last-Event-ID stays the last
+        transition's; missed messages: GET /v1/sessions/{id}/messages?after=)."""
+        ok, finals, texts = feed_access(request)
+        feed = hub.feed
+        sub = feed.subscribe()
+        replay = feed.replay(feed.resume_after(request.headers.get("last-event-id", "")),
+                             lambda t: ok(t["scope"], t["run_id"]))
+
+        async def gen():
+            try:
+                yield "retry: 2000\n\n"
+                for t in replay:
+                    yield sse(feed.public(t, finals), feed.event_id(t))
+                while not await request.is_disconnected():
+                    try:
+                        t = await asyncio.wait_for(sub.queue.get(), timeout=KEEPALIVE_S)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if not ok(t["scope"], t["run_id"]):
+                        continue
+                    if is_message(t):
+                        if texts:
+                            yield sse({"type": "message", **feed.public_message(t)})
+                    else:
+                        yield sse(feed.public(t, finals), feed.event_id(t))
+            finally:
+                feed.unsubscribe(sub)
+
+        return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.websocket("/v1/ws")
+    async def feed_ws(ws: WebSocket):
+        """Session feed over WebSocket (docs/SPEC.md "Session feed"). Server -> client: `{type: "sessions", version,
+        host, sessions: [Session]}` on connect, then `{type: "transition", ...Transition}` per state change,
+        `{type: "removed", ...}` when a session leaves the list (dismissed or expired) and
+        `{type: "message", ...Message}` per new chat message (only when message capture is allowed for this caller).
+        Client -> server: `{type: "resume", after: <transition id>, messages_after?: <message id>}` replays what it
+        missed (messages too, when `messages_after` is a message id of this server instance), then `{type: "resumed",
+        count, complete}` (complete false: another server instance or older than the buffer: rely on the snapshot);
+        `{type: "send", session_id, text}` -> `{type: "error", reason: "not_supported_yet"}` (later). Same auth and
+        privacy gates as GET /v1/sessions; a rejected viewer is closed with 1008 before accept."""
+        try:
+            ok, finals, texts = feed_access(ws)
+        except HTTPException as e:
+            await ws.close(code=1008, reason=str(e.detail)[:120])
+            return
+        feed = hub.feed
+        sub = feed.subscribe()
+        sent: set[int] = set()  # seqs this connection already got (a resume never repeats one)
+        sent_m: set[int] = set()  # same for message seqs
+        recv: asyncio.Future | None = None
+        nxt: asyncio.Future | None = None
+
+        async def send_t(t: dict) -> None:
+            if is_message(t):
+                if texts and t["seq"] not in sent_m and ok(t["scope"], t["run_id"]):
+                    sent_m.add(t["seq"])
+                    await ws.send_json({"type": "message", **feed.public_message(t)})
+                return
+            if t["seq"] not in sent and ok(t["scope"], t["run_id"]):
+                sent.add(t["seq"])
+                await ws.send_json({"type": "transition", **feed.public(t, finals)})
+
+        try:
+            await ws.accept()
+            await ws.send_json({"type": "sessions", **feed.list(lambda s: ok(s.scope, s.run_id), finals)})
+            recv = asyncio.ensure_future(ws.receive_text())
+            nxt = asyncio.ensure_future(sub.queue.get())
+            while True:
+                done, _ = await asyncio.wait({recv, nxt}, return_when=asyncio.FIRST_COMPLETED)
+                if nxt in done:
+                    await send_t(nxt.result())
+                    nxt = asyncio.ensure_future(sub.queue.get())
+                if recv in done:
+                    raw = recv.result()
+                    recv = asyncio.ensure_future(ws.receive_text())
+                    try:
+                        msg = json.loads(raw)
+                        kind = msg.get("type") if isinstance(msg, dict) else None
+                    except ValueError:
+                        kind = None
+                    if kind == "resume":
+                        after = feed.resume_after(str(msg.get("after") or ""))
+                        missed = feed.replay(after, lambda t: True)
+                        n = len([t for t in missed if t["seq"] not in sent and ok(t["scope"], t["run_id"])])
+                        for t in missed:
+                            await send_t(t)
+                        for m in feed.messages_since(feed.message_after(str(msg.get("messages_after") or ""))):
+                            await send_t(m)
+                        await ws.send_json({"type": "resumed", "count": n,
+                                            "complete": bool(after) and after >= feed.first_seq() - 1})
+                    elif kind == "send":
+                        await ws.send_json({"type": "error", "reason": "not_supported_yet", "request": "send"})
+                    else:
+                        await ws.send_json({"type": "error", "reason": "bad_message"})
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            feed.unsubscribe(sub)
+            for fut in (recv, nxt):
+                if fut is not None:
+                    fut.cancel()
+
     @app.post("/live/topology")
     async def topology(body: dict, request: Request):
         require_ingest_key(request)
@@ -352,7 +522,8 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     def health(request: Request):
         base = {"ok": True, "version": __version__, "ui": (STATIC / "index.html").exists(), "run": bool(run_webhook),
                 "approve": bool(approve_webhook),
-                "auth": bool(secret), "ingest_auth": bool(ingest_keys), "prompts": hub.claude_code.capture_prompts}
+                "auth": bool(secret), "ingest_auth": bool(ingest_keys), "prompts": hub.claude_code.capture_prompts,
+                "finals": hub.feed.capture_finals}
         f = viewer(request, required=False)
         if f is None:  # secure mode without a token: liveness only
             return base

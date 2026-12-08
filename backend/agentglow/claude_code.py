@@ -80,6 +80,8 @@ MAX_TRACES = 64
 HOLD_MS = 1000  # a SubagentStart that beat its Agent PreToolUse (async hooks) waits this long for it
 MAX_ORPHANS = 16  # cap on orphaned agents per session: a lost hook can't leak spans forever
 SESSION_IDLE_MIN = 10.0  # default AGENTGLOW_SESSION_IDLE_MIN: a session silent this long was abandoned
+# Notification types that mean the user is needed now (Claude Code hooks docs, `notification_type` matcher values)
+NEEDS_TYPES = frozenset({"permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"})
 SOURCE_RE = re.compile(r"^agent\.(?:builtin|custom|plugin)\.(.+)$")
 
 
@@ -225,6 +227,7 @@ class _Session:
     ai_title: str = ""  # latest auto title seen
     title_at: int | None = None  # last title check
     title_sig: tuple = ()  # (size, mtime) of the transcript at that check
+    needs: dict | None = None  # open `agentglow.wait` span of a "needs you" Notification (ends on the next hook)
 
 
 def _usage(a: dict) -> tuple[int, int, int]:
@@ -299,6 +302,9 @@ class ClaudeCodeAdapter:
             self._spawn_sub(s, p, _meta(p.get("agent_transcript_path")), now, now, out)
         if aid and str(aid) in s.agents:
             s.agents[str(aid)].last = now
+        if s.needs is not None and ev != "Notification":  # the user answered (or the turn moved on): stop waiting
+            self._end(s.needs, now, out)
+            s.needs = None
         if ev == "UserPromptSubmit":  # a /rename shows on the next prompt; the first run gets the title too
             self._refresh_title(s, now, out, force=True)
         if ev in ("Stop", "StopFailure", "UserPromptSubmit", "SessionEnd"):
@@ -309,6 +315,13 @@ class ClaudeCodeAdapter:
         if ev != "UserPromptSubmit" and s.id in self.sessions:
             self._refresh_title(s, now, out)
         return out
+
+    def session_info(self, sid: str) -> tuple[str, str | None, set]:
+        """(title, current run id, open subagent ids) of a hooks session, for the session feed (sessions.py)."""
+        s = self.sessions.get(sid)
+        if s is None:
+            return "", None, set()
+        return s.custom_title or s.ai_title, s.turn.run_id if s.turn else None, set(s.agents)
 
     def tick(self, now: int) -> list[dict]:
         out: list[dict] = []
@@ -546,6 +559,21 @@ class ClaudeCodeAdapter:
     def _on_StopFailure(self, s: _Session, p: dict, now: int, out: list) -> None:
         """The turn ended on an API error (Stop does not fire): same as Stop."""
         self._on_Stop(s, p, now, out)
+
+    def _on_Notification(self, s: _Session, p: dict, now: int, out: list) -> None:
+        """A "needs you" notification (NEEDS_TYPES: a permission prompt that waited ~6 s, an MCP elicitation, an agent
+        asking for input) = a wait span `agentglow.wait` "needs you" (`title` = the notification text, redacted, max 80)
+        under the agent it is about (`agent_id`, else the main agent): the scene shows that agent waiting. Ended by
+        the session's next hook of any other kind. Other types (idle_prompt, auth_success, ...) draw nothing."""
+        if str(p.get("notification_type") or "") not in NEEDS_TYPES or s.needs is not None:
+            return
+        aid = p.get("agent_id")
+        ag = s.agents.get(str(aid)) if aid else (s.turn.main if s.turn else None)
+        if ag is None or ag.closed:
+            return
+        s.needs = self._span(ag.turn, ag.span, "needs you", now, {
+            "agentglow.wait": "needs you", "agentglow.wait.title": str(p.get("message") or "")[:200]})
+        out.append({"kind": "start", "span": s.needs})
 
     def _on_SessionEnd(self, s: _Session, p: dict, now: int, out: list) -> None:
         if s.traces and self._pending_traces(s):  # trace spans still on the way: tick() / traces() close it
@@ -841,6 +869,9 @@ class ClaudeCodeAdapter:
     def _close_session(self, s: _Session, now: int, out: list, reason: str = "") -> None:
         """Close everything still open. `reason` (e.g. "abandoned") ends up on the run's `completed` event."""
         attrs = {"agentglow.run.end_reason": reason} if reason else {}
+        if s.needs is not None:
+            self._end(s.needs, now, out)
+            s.needs = None
         # Close any subagents still waiting in s.stopping
         for tid in list(s.stopping):
             self._finish_sub(s, tid, now, out)

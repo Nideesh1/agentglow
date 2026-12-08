@@ -17,6 +17,7 @@ export const HOOK_EVENTS = [
   ["SubagentStop", true],
   ["Stop", false],
   ["StopFailure", false],
+  ["Notification", false],
   ["SessionEnd", false],
 ];
 
