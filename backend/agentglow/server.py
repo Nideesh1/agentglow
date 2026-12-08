@@ -182,7 +182,7 @@ def ingest_key_ok(keys: tuple[bytes, ...], request: Request) -> bool:
 def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_webhook: str | None = None,
                run_transport=None, approve_webhook: str | None = None, secret: str | None = None, ingest_key: str | list[str] | None = None,
                capture_prompts: bool = False, run_idle_min: float | None = None,
-               capture_finals: bool = False) -> FastAPI:
+               capture_finals: bool = False, session_reap_s: float = 0) -> FastAPI:
     """`run_webhook` (or AGENTGLOW_RUN_WEBHOOK): URL that POST /live/run forwards `{topic, scope?}` to (your trigger
     endpoint); the UI shows "Run agents" only when it is set. GET /live/run proxies `GET <webhook>` for an optional
     `{workflows: [{id, label, topic}]}` listing (the UI's workflow picker). `run_transport` is an optional httpx transport (tests).
@@ -201,9 +201,12 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     turns it on (AGENTGLOW_CAPTURE_FINALS=1 with a loopback --host or an ingest key). With an ingest key configured,
     only callers sending it get `last_message`.
     `run_idle_min` (or AGENTGLOW_RUN_IDLE_MIN, default 30, 0 = off): an open run with no events this long that is not
-    waiting (no open wait / approval / sleep, or only ones whose `until` passed) is closed as abandoned."""
+    waiting (no open wait / approval / sleep, or only ones whose `until` passed) is closed as abandoned.
+    `session_reap_s`: every this many seconds the session feed ends this host's sessions whose Claude Code process is
+    gone (~/.claude/sessions, sessions.py). 0 = off (the default here: `agentglow serve` turns it on, 30 s)."""
     hub = hub or Hub(capture_prompts=capture_prompts, capture_finals=capture_finals or capture_prompts,
-                     run_idle_ms=None if run_idle_min is None else int(max(0.0, run_idle_min) * 60_000))
+                     run_idle_ms=None if run_idle_min is None else int(max(0.0, run_idle_min) * 60_000),
+                     session_reap_ms=int(max(0.0, session_reap_s) * 1000))
     falkor_url = falkor_url or os.environ.get("AGENTGLOW_FALKOR_URL")
     run_webhook = run_webhook or os.environ.get("AGENTGLOW_RUN_WEBHOOK") or None
     approve_webhook = approve_webhook or os.environ.get("AGENTGLOW_APPROVE_WEBHOOK") or None
@@ -358,6 +361,20 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
         ok, finals, _ = feed_access(request)
         return hub.feed.list(lambda s: ok(s.scope, s.run_id), finals)
 
+    @app.delete("/v1/sessions/{session_id}")
+    def dismiss_session(session_id: str, request: Request):
+        """Remove a session from the list (and its messages): `{version, session_id, host, removed: true}`. Viewers get
+        a `removed` frame (/v1/ws, /v1/sessions/stream). A later hook of the session lists it again. 404 when the
+        session is unknown or outside the viewer's scope / run."""
+        ok, _, _ = feed_access(request)
+        feed = hub.feed
+        s = feed.session(session_id)
+        if s is None or not ok(s.scope, s.run_id):
+            raise HTTPException(404, "no such session")
+        host = s.host or feed.host
+        feed.dismiss(session_id, now_ms())
+        return {"version": VERSION, "session_id": session_id, "host": host, "removed": True}
+
     @app.get("/v1/sessions/{session_id}/messages")
     def session_messages(session_id: str, request: Request, after: str = ""):
         """One session's chat history (sessions.py Message), oldest first: `{version, session_id, host, messages,
@@ -378,6 +395,7 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     async def sessions_stream(request: Request):
         """SSE of session state transitions (sessions.py Transition). A reconnect with Last-Event-ID gets the
         transitions it missed (same server instance, last 1000). Kept for curl / EventSource; /v1/ws is the main path.
+        A session leaving the list comes as a frame with `type: "removed"` (it has an id like a transition).
         New messages arrive as `data: {type: "message", ...Message}` without an SSE id (Last-Event-ID stays the last
         transition's; missed messages: GET /v1/sessions/{id}/messages?after=)."""
         ok, finals, texts = feed_access(request)
@@ -412,7 +430,8 @@ def create_app(*, falkor_url: str | None = None, hub: Hub | None = None, run_web
     @app.websocket("/v1/ws")
     async def feed_ws(ws: WebSocket):
         """Session feed over WebSocket (docs/SPEC.md "Session feed"). Server -> client: `{type: "sessions", version,
-        host, sessions: [Session]}` on connect, then `{type: "transition", ...Transition}` per state change and
+        host, sessions: [Session]}` on connect, then `{type: "transition", ...Transition}` per state change,
+        `{type: "removed", ...}` when a session leaves the list (dismissed or expired) and
         `{type: "message", ...Message}` per new chat message (only when message capture is allowed for this caller).
         Client -> server: `{type: "resume", after: <transition id>, messages_after?: <message id>}` replays what it
         missed (messages too, when `messages_after` is a message id of this server instance), then `{type: "resumed",

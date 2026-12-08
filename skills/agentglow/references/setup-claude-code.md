@@ -113,7 +113,9 @@ title, cwd_name, state, since, last_message, needs}]}`, then `{"type": "transiti
 cwd_name, from, to, at, last_message?, needs?}` per change; send `{"type": "resume", "after": <id>}` after a reconnect
 to get missed ones. `GET /v1/sessions` = the snapshot over HTTP, `GET /v1/sessions/stream` = transitions as SSE. `state`: `working`, `done` (Stop, then
 `AGENTGLOW_DONE_AFTER_S` = 3 s of quiet, never while a background task still runs), `needs_you` (a permission prompt
-or MCP question; `needs` = Claude Code's text), `failed` (StopFailure), `idle`, `ended`. `last_message` (the last
+or MCP question; `needs` = Claude Code's text), `failed` (StopFailure), `idle`, `ended` (SessionEnd, or its process
+is gone: checked in `~/.claude/sessions` every 30 s). A `{"type": "removed", session_id, reason}` frame means the
+session left the list (dismissed with `DELETE /v1/sessions/{id}`, or ended 10 min ago). `last_message` (the last
 reply, redacted, one line, max 500) stays `null` unless the server runs with `AGENTGLOW_CAPTURE_FINALS=1` (export it
 before `npx agentglow setup` / `start`; loopback, or an ingest key that callers must send). Same viewer auth as
 `/live/stream`. Contract: docs/SPEC.md "Session feed".

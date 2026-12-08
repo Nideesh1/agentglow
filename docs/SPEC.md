@@ -56,8 +56,8 @@ Optional React embed: `npm i agentglow` → `<AgentScene theme="neural" source="
     "kind"?, "peers"?: [co-touched names]}], "ts"}`, LRU-bounded to 600 names (`AGENTGLOW_GRAPH_TOUCHED`), filtered
     by the viewer's scope / run (the last run that touched each name). It lights nothing; the viewer rebuilds its
     dynamic graph nodes from it (below).
-  - `GET /v1/ws` (WebSocket), `GET /v1/sessions`, `GET /v1/sessions/stream`, `GET /v1/sessions/{id}/messages` -
-    Claude Code session status feed and chat history (see "Session feed").
+  - `GET /v1/ws` (WebSocket), `GET /v1/sessions`, `GET /v1/sessions/stream`, `GET /v1/sessions/{id}/messages`,
+    `DELETE /v1/sessions/{id}` - Claude Code session status feed and chat history (see "Session feed").
   - `POST /live/topology` - `{server, resources:[{name, kind}]}` → `mcp_register` (also `agentglow.register_mcp(...)`).
   - `GET /live/graph` - optional graph sample `{nodes:[{id,name,kind}],links:[{source,target}]}`; FalkorDB provider when `AGENTGLOW_FALKOR_URL`/`--falkor` set (graph name = the URL path, else `AGENTGLOW_FALKOR_GRAPH`, default `demo`), else an empty graph `{nodes: [], links: []}` → UI uses its built-in sample.
     Dynamic nodes (every theme, `frontend/src/scenes/shared/graphDyn.ts`): the sample is the first 220 nodes, so in a big
@@ -621,8 +621,9 @@ docstring is the schema); a hub pooling several machines will key sessions by (`
 
 **WebSocket `GET /v1/ws`** (the consumer path). JSON text messages:
 - server -> client, on connect: `{"type": "sessions", "version": 1, "host", "sessions": [Session]}`, then
-  `{"type": "transition", ...Transition}` for each state change and `{"type": "message", ...Message}` for each new chat
-  message (only to callers allowed to see message text, below).
+  `{"type": "transition", ...Transition}` for each state change, `{"type": "removed", ...Removed}` when a session
+  leaves the list, and `{"type": "message", ...Message}` for each new chat message (only to callers allowed to see
+  message text, below).
 - client -> server `{"type": "resume", "after": "<transition id>", "messages_after"?: "<message id>"}`: the
   transitions after it that this connection has not had yet (the last 1000, same server instance), and with
   `messages_after` the stored messages after that id (same server instance), then `{"type": "resumed", "count",
@@ -653,9 +654,19 @@ Transition: `{id, session_id, host, title, cwd_name, from, to, at, last_message?
 (resume after it), `from` is `null` for a session's first state, `at` epoch ms, `last_message` on transitions to
 `done` / `failed` when allowed, `needs` on transitions to `needs_you`.
 
+Removed: `{type: "removed", id, session_id, host, title, cwd_name, from, at, reason}`: the session left the list and
+its message history is gone. `id` is from the same sequence as transitions (a `resume` replays it, an SSE reconnect
+too), `from` = its last state, `reason` = `dismissed` (`DELETE /v1/sessions/{id}`) or `expired` (ended for the grace
+period, no hook for 24 h, or evicted beyond 64 sessions). A later hook of the session lists it again (a transition
+from `null`). Consumers that only read transitions can ignore it.
+
+`DELETE /v1/sessions/{session_id}` -> `{"version": 1, "session_id", "host", "removed": true}`: removes the session
+from the list (a viewer clearing a row it does not care about); every viewer gets the `removed` frame. 404 when the
+session is unknown or outside the viewer's scope / run. Same auth as `GET /v1/sessions`.
+
 `GET /v1/sessions/stream` - the same transitions as SSE (`id:` line = the transition id, `data:` = the Transition), for
 curl / EventSource; a reconnect with `Last-Event-ID` from the same server instance gets the ones it missed, a fresh
-connection gets no history. New messages come as `data: {"type": "message", ...Message}` without an `id:` line (the
+connection gets no history. A removal comes as `data: {"type": "removed", ...}` with its `id:` line. New messages come as `data: {"type": "message", ...Message}` without an `id:` line (the
 Last-Event-ID stays the last transition's; read missed messages with the history endpoint). Keepalive 15 s. Prefer
 the WebSocket.
 
@@ -685,7 +696,20 @@ States:
 - `failed`: StopFailure (an API error ended the turn), at once; `last_message` is Claude Code's error text.
 - `idle`: just started (SessionStart), interrupted (an `idle_prompt` while working: Esc fires no Stop), or working with
   no hook for `AGENTGLOW_SESSION_IDLE_MIN` (terminal closed without SessionEnd, or one very long tool call).
-- `ended`: SessionEnd; listed for 10 more minutes. Sessions with no hook for 24 h are dropped; at most 64 are kept.
+- `ended`: SessionEnd, or its Claude Code process is gone (liveness reaping, below); listed for
+  `AGENTGLOW_ENDED_KEEP_MIN` more minutes (default 10), then removed (a `removed` frame, `reason: "expired"`).
+  Sessions with no hook for 24 h are removed; at most 64 are kept.
+
+Liveness reaping: Claude Code writes one `~/.claude/sessions/<pid>.json` per running session (`$CLAUDE_CONFIG_DIR/
+sessions` when set) with its `sessionId` and `pid`. Every `AGENTGLOW_SESSION_REAP_S` seconds (`agentglow serve
+--session-reap-s`, default 30, 0 = off; off in `create_app()` unless `session_reap_s` is passed) the server reads those
+files (only the `.json` ones, never the `.key` files beside them) and ends each session of this host that no file with a
+live pid names and that had no hook for one interval (a just-started session may have no file yet). A session killed
+without SessionEnd, or a forked copy whose process exited, so leaves the list within about 10 minutes. The pid check is
+signal 0 (Windows: the file alone counts); a file whose `pidDomain` is not this platform counts as alive. No sessions dir
+(not a Claude Code machine) or a file that does not parse (being written): nothing is reaped that round. Only sessions
+whose `host` is this machine's are reaped, so a hub pooling several machines never ends another machine's sessions.
+`claude agents --json` lists the same sessions but costs a subprocess; it is not used.
 
 Auth and privacy: all three endpoints use the viewer auth of `/live/stream` (with `AGENTGLOW_SECRET` a Bearer token; its
 scope / run restrict the sessions: hook URL `?scope=`). User prompts become messages only with prompt capture
@@ -700,9 +724,12 @@ as agent-view state that is not a stable interface).
 **UI: the `/sessions` page** (`frontend/src/SessionsPage.tsx`, connection `scenes/shared/sessionFeed.ts`, reducer
 `sessions.ts`, markdown `markdown.ts` + `MessageMarkdown.tsx`): a page of its own (no 3D scene; the server's SPA
 fallback serves it, the app router never treats `sessions` as a theme), linked from the gallery and from the HUD top
-bar in live mode. Left: one row per session: title (else `cwd_name`), state pill, host chip (only when the list spans
+bar in live mode. Left: one row per session: title (else `cwd_name`; when two listed rows share a title, both show
+their short session id after it, the thread header too), state pill, host chip (only when the list spans
 more than one host; the bar names a single host once), time since the last change, a preview (the `needs` text, else the last message); `needs_you` rows are amber and counted in the heading and
-the tab title. Sorted needs_you, working, then most recent change; "hide ended / idle" filters (kept per browser).
+the tab title. Sorted needs_you, working, then most recent change; "hide ended / idle" filters (kept per browser). Each row has a
+dismiss button (x; Delete or Backspace on a focused row): `DELETE /v1/sessions/{id}`, the row leaves at once, focus
+and the selection move to a neighbour, and other viewers drop it from the `removed` frame.
 Right: the selected session's conversation as a chat thread (the user's prompts and Claude's replies, markdown
 rendered as elements, never as HTML: code blocks with copy, lists, links http(s) / mailto only), timestamps and day
 separators, a "working" indicator while the last message is the user's, the `needs` text, auto-scroll while at the

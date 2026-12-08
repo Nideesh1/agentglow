@@ -47,13 +47,14 @@ ABANDON_EVERY_MS = 60_000  # how often the abandoned-run check runs
 class Hub:
     def __init__(self, buffer: int | None = None, capture_prompts: bool = False, idle_ms: int | None = None,
                  run_idle_ms: int | None = None, capture_finals: bool | None = None,
-                 done_ms: int | None = None) -> None:
+                 done_ms: int | None = None, session_reap_ms: int = 0) -> None:
         self.mapper = Mapper()
         self.claude_code = ClaudeCodeAdapter(capture_prompts=capture_prompts)
         # session status feed (GET /v1/sessions) and its message history: assistant replies only with final capture
         # (prompt capture implies it), user prompts only with prompt capture
         self.feed = SessionFeed(capture_finals=capture_prompts if capture_finals is None else capture_finals,
-                                done_ms=done_ms, idle_ms=self.claude_code.idle_ms, capture_prompts=capture_prompts)
+                                done_ms=done_ms, idle_ms=self.claude_code.idle_ms, capture_prompts=capture_prompts,
+                                reap_ms=session_reap_ms)
         # replay buffer (events); AGENTGLOW_BUFFER overrides the default (small values exercise the snapshot path)
         self.buffer: deque[dict] = deque(maxlen=buffer or int(os.environ.get("AGENTGLOW_BUFFER") or 5000))
         self.live = LiveState()  # open runs' state-carrying events, replayed once they left the buffer

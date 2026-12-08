@@ -27,6 +27,10 @@ Transition {id, session_id, host, title, cwd_name, from, to, at, last_message?, 
   at            int        epoch ms
   last_message  str        on to == done / failed, when allowed
   needs         str        on to == needs_you
+Removed {type: "removed", id, session_id, host, title, cwd_name, from, at, reason}
+  the session left the list (its messages with it); same id sequence and replay as transitions
+  reason        str        "dismissed" (DELETE /v1/sessions/{id}) or "expired" (ended for ended_keep_ms, no hook for
+                           FORGET_MS, or evicted beyond max_sessions). A later hook of the session lists it again.
 
 States (`STATES`):
 - `idle`: known but nothing running: just started (SessionStart), interrupted (an `idle_prompt` notification while
@@ -39,7 +43,15 @@ States (`STATES`):
 - `needs_you`: a `permission_prompt` / `elicitation_dialog` / `agent_needs_input` notification; `needs` holds its
   text. Any later activity, Stop or prompt leaves it.
 - `failed`: StopFailure (an API error ended the turn), at once.
-- `ended`: SessionEnd. Kept for ENDED_KEEP_MS, then dropped.
+- `ended`: SessionEnd, or the reaper found its Claude Code process gone. Kept for `ended_keep_ms`
+  (AGENTGLOW_ENDED_KEEP_MIN, default 10), then removed.
+
+Liveness reaping (`reap`, every `reap_ms`; 0 = off, `agentglow serve` turns it on: AGENTGLOW_SESSION_REAP_S, default
+30): Claude Code writes one `<pid>.json` per running session to `~/.claude/sessions` (CLAUDE_CONFIG_DIR/sessions),
+with `sessionId` and `pid`. A session of this host that is in no such file with a live pid and has had no hook for
+`reap_ms` is ended. No sessions dir (not a Claude Code machine), or a file that does not parse (being written): no
+reaping that round. Only sessions whose `host` is this machine's are reaped (a hub pooling machines must not end the
+others'). Only the `.json` files are read, never the `.key` files next to them.
 
 Message history: the last MAX_MESSAGES messages per session, in memory, dropped with the session.
 
@@ -54,11 +66,14 @@ capped.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
+import sys
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .claude_code import NEEDS_TYPES
@@ -72,7 +87,8 @@ BG_DONE = {"completed", "done", "failed", "killed", "stopped", "cancelled", "can
 NEEDS_MAX = 200
 MAX_SESSIONS = 64
 MAX_TRANSITIONS = 1000  # replay buffer of the stream
-ENDED_KEEP_MS = 10 * 60_000  # an ended session stays listed this long
+ENDED_KEEP_MIN = 10.0  # default AGENTGLOW_ENDED_KEEP_MIN: an ended session stays listed this long
+REAP_S = 30.0  # default AGENTGLOW_SESSION_REAP_S of `agentglow serve`: how often dead sessions are looked for
 FORGET_MS = 24 * 3600_000  # a session with no hook this long is dropped from the list
 MAX_MESSAGES = 200  # message history kept per session
 
@@ -85,6 +101,60 @@ def done_ms_from_env() -> int:
     return int(max(0.0, v) * 1000)
 
 
+def ended_keep_ms_from_env() -> int:
+    try:
+        v = float(os.environ.get("AGENTGLOW_ENDED_KEEP_MIN") or ENDED_KEEP_MIN)
+    except ValueError:
+        v = ENDED_KEEP_MIN
+    return int(max(0.0, v) * 60_000)
+
+
+def claude_sessions_dir() -> Path:
+    """Where Claude Code lists its running sessions (one `<pid>.json` each)."""
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+
+
+def pid_alive(pid: int) -> bool:
+    """The process exists (signal 0: nothing is sent). On Windows os.kill would terminate it, so a listed session
+    counts as alive there (Claude Code removes the file when it exits)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    except OSError:
+        return False
+    return True
+
+
+def live_session_ids(d: Path, alive: Callable[[int], bool] = pid_alive) -> set[str] | None:
+    """Session ids of the running Claude Code processes listed in `d`; None when `d` is missing or a file does not
+    parse (then nothing is reaped). A file whose `pidDomain` is not this platform cannot be checked: counted alive."""
+    if not d.is_dir():
+        return None
+    ids: set[str] = set()
+    for f in d.glob("*.json"):  # never the `.key` files
+        try:
+            o = json.loads(f.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue  # removed meanwhile: that process exited
+        except (OSError, ValueError):
+            return None
+        if not isinstance(o, dict) or not isinstance(o.get("sessionId"), str):
+            continue
+        pid, dom = o.get("pid"), o.get("pidDomain")
+        if isinstance(dom, str) and dom and dom != sys.platform:
+            ids.add(o["sessionId"])
+        elif isinstance(pid, int) and alive(pid):
+            ids.add(o["sessionId"])
+    return ids
+
+
 @dataclass
 class _S:
     id: str
@@ -94,6 +164,7 @@ class _S:
     act: int  # last activity (prompt / tool / subagent start), the done debounce counts from here
     cwd_name: str = ""
     title: str = ""
+    host: str = ""  # the machine the session runs on (this server's host for hooks it receives)
     scope: str | None = None
     run_id: str | None = None
     stopped: bool = False  # a Stop / StopFailure was seen and no prompt since
@@ -112,7 +183,7 @@ def hostname() -> str:
 
 def session_shape(s: _S, host: str, finals: bool) -> dict:
     """The wire shape of one session (see the module docstring)."""
-    return {"session_id": s.id, "host": host, "title": s.title or None, "cwd_name": s.cwd_name or None,
+    return {"session_id": s.id, "host": s.host or host, "title": s.title or None, "cwd_name": s.cwd_name or None,
             "state": s.state, "since": s.since, "last_message": s.last_message if finals else None,
             "needs": s.needs if s.state == "needs_you" else None}
 
@@ -123,7 +194,10 @@ def message_shape(m: dict, event_id: str) -> dict:
 
 
 def transition_shape(t: dict, event_id: str, finals: bool) -> dict:
-    """The wire shape of one stored transition (see the module docstring): no seq / scope / run_id."""
+    """The wire shape of one stored transition or removal (see the module docstring): no seq / scope / run_id."""
+    if t.get("type") == "removed":
+        return {"type": "removed", "id": event_id,
+                **{k: t[k] for k in ("session_id", "host", "title", "cwd_name", "from", "at", "reason")}}
     out = {"id": event_id, **{k: t[k] for k in ("session_id", "host", "title", "cwd_name", "from", "to", "at")}}
     if finals and t.get("last_message"):
         out["last_message"] = t["last_message"]
@@ -140,7 +214,8 @@ class FeedSub:
 class SessionFeed:
     def __init__(self, capture_finals: bool = False, done_ms: int | None = None, idle_ms: int = 10 * 60_000,
                  max_sessions: int = MAX_SESSIONS, capture_prompts: bool = False,
-                 max_messages: int = MAX_MESSAGES) -> None:
+                 max_messages: int = MAX_MESSAGES, reap_ms: int = 0, ended_keep_ms: int | None = None,
+                 sessions_dir: Path | None = None, alive: Callable[[int], bool] = pid_alive) -> None:
         self.capture_finals = capture_finals
         self.capture_prompts = capture_prompts
         self.host = hostname()
@@ -155,6 +230,12 @@ class SessionFeed:
         self.max_messages = max_messages
         self.messages: dict[str, deque[dict]] = {}  # session id -> its last max_messages messages
         self.mseq = 0
+        # liveness reaping (module docstring): 0 = off
+        self.reap_ms = reap_ms
+        self.reap_at = 0
+        self.ended_keep_ms = ended_keep_ms if ended_keep_ms is not None else ended_keep_ms_from_env()
+        self.sessions_dir = sessions_dir
+        self.alive = alive
 
     # ------------------------------------------------------------------ input
     def hook(self, p: dict, now: int, scope: str | None = None, info: Callable[[str], tuple] | None = None) -> None:
@@ -168,10 +249,9 @@ class SessionFeed:
         if s is None:
             if ev in ("SessionEnd", ""):
                 return
-            s = self.sessions[sid] = _S(sid, "", now, now, now)
+            s = self.sessions[sid] = _S(sid, "", now, now, now, host=self.host)
             while len(self.sessions) > self.max_sessions:
-                old, _ = self.sessions.popitem(last=False)
-                self.messages.pop(old, None)
+                self._drop(next(iter(self.sessions)), now, "expired")
         self.sessions.move_to_end(sid)
         s.last = now
         if scope:
@@ -219,16 +299,38 @@ class SessionFeed:
             self._to(s, "working" if ev not in ("Notification",) else "idle", now)
 
     def tick(self, now: int, info: Callable[[str], tuple] | None = None) -> None:
+        if self.reap_ms and now >= self.reap_at:
+            self.reap_at = now + self.reap_ms
+            self.reap(now)
         for sid, s in list(self.sessions.items()):
-            if s.state == "ended" and now - s.since >= ENDED_KEEP_MS or now - s.last >= FORGET_MS:
-                del self.sessions[sid]
-                self.messages.pop(sid, None)
+            if s.state == "ended" and now - s.since >= self.ended_keep_ms or now - s.last >= FORGET_MS:
+                self._drop(sid, now, "expired")
                 continue
             self._info(s, info)
             if s.state == "working" and s.stopped and now - s.act >= self.done_ms and not self._bg_busy(s, info):
                 self._to(s, "done", now)
             elif s.state == "working" and not s.stopped and self.idle_ms and now - s.last >= self.idle_ms:
                 self._to(s, "idle", now)
+
+    def reap(self, now: int) -> int:
+        """End this host's sessions whose Claude Code process is gone (module docstring); how many were ended."""
+        live = live_session_ids(self.sessions_dir or claude_sessions_dir(), self.alive)
+        if live is None:
+            return 0
+        n = 0
+        for s in list(self.sessions.values()):
+            if s.host != self.host or s.state == "ended" or s.id in live or now - s.last < self.reap_ms:
+                continue
+            self._to(s, "ended", now)
+            n += 1
+        return n
+
+    def dismiss(self, sid: str, now: int) -> bool:
+        """Remove a session from the list (and its messages); a later hook of it lists it again."""
+        if sid not in self.sessions:
+            return False
+        self._drop(sid, now, "dismissed")
+        return True
 
     # ------------------------------------------------------------------ output
     def list(self, match: Callable[[_S], bool] = lambda s: True, finals: bool = True) -> dict:
@@ -317,10 +419,20 @@ class SessionFeed:
         if q and q[-1]["role"] == role == "assistant" and q[-1]["text"] == text:
             return  # the same reply again (a Stop repeated after a background report): one message
         self.mseq += 1
-        m = {"type": "message", "seq": self.mseq, "session_id": s.id, "host": self.host, "role": role, "text": text,
+        m = {"type": "message", "seq": self.mseq, "session_id": s.id, "host": s.host or self.host, "role": role, "text": text,
              "at": now, "scope": s.scope, "run_id": s.run_id}
         q.append(m)
         self._publish(m)
+
+    def _drop(self, sid: str, now: int, reason: str) -> None:
+        s = self.sessions.pop(sid)
+        self.messages.pop(sid, None)
+        self.seq += 1
+        t = {"type": "removed", "seq": self.seq, "session_id": s.id, "host": s.host or self.host,
+             "title": s.title or None, "cwd_name": s.cwd_name or None, "from": s.state or None, "at": now,
+             "reason": reason, "scope": s.scope, "run_id": s.run_id}
+        self.transitions.append(t)
+        self._publish(t)
 
     def _publish(self, item: dict) -> None:
         for sub in list(self.subs):
@@ -358,7 +470,7 @@ class SessionFeed:
         if old == state:  # a new needs_you text while already waiting: refreshed, no transition
             return
         self.seq += 1
-        t = {"seq": self.seq, "session_id": s.id, "host": self.host, "title": s.title or None, "cwd_name": s.cwd_name or None,
+        t = {"seq": self.seq, "session_id": s.id, "host": s.host or self.host, "title": s.title or None, "cwd_name": s.cwd_name or None,
              "from": old or None, "to": state, "at": now, "scope": s.scope, "run_id": s.run_id,
              "last_message": s.last_message if state in ("done", "failed") else None,
              "needs": s.needs if state == "needs_you" else None}

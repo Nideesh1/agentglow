@@ -27,6 +27,8 @@ export type SessionFeed = {
   info: FeedInfo;
   /** (re)read one session's chat history, merged into its thread */
   loadHistory: (sessionId: string) => void;
+  /** remove a session from the list (DELETE /v1/sessions/{id}); every viewer gets a `removed` frame */
+  dismiss: (host: string, sessionId: string) => Promise<boolean>;
 };
 
 export function useSessionFeed(enabled: boolean): SessionFeed {
@@ -98,7 +100,7 @@ export function useSessionFeed(enabled: boolean): SessionFeed {
         const sse = createSseParser((d) => {
           try {
             const o = JSON.parse(d);
-            deliver(o && o.type === "message" ? o : { type: "transition", ...o });
+            deliver(o && (o.type === "message" || o.type === "removed") ? o : { type: "transition", ...o });
           } catch {
             /* not JSON: skip */
           }
@@ -144,5 +146,20 @@ export function useSessionFeed(enabled: boolean): SessionFeed {
     [source, scope, run, token],
   );
 
-  return { st, info, loadHistory };
+  const dismiss = useCallback(
+    async (host: string, sessionId: string) => {
+      try {
+        const r = await fetch(`${source}/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE", headers: authHeaders({ scope, run, token }) });
+        if (!r.ok && r.status !== 404) return false;
+      } catch {
+        return false;
+      }
+      // the frame may still be on its way (or this viewer's stream is down): drop the row now; the frame is a no-op then
+      dispatch({ type: "message", msg: { type: "removed", host, session_id: sessionId }, now: Date.now() });
+      return true;
+    },
+    [source, scope, run, token],
+  );
+
+  return { st, info, loadHistory, dismiss };
 }

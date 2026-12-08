@@ -5,8 +5,10 @@
  *
  * Messages: a `sessions` snapshot (the truth: replaces every row), `transition`s (one state change each; one older
  * than the row's `since` is a late replay and only advances the resume id), `resumed` after a `{type: "resume"}`,
- * `message`s (one chat message each: appended to its session's thread, deduplicated by id) and `history` (a
- * `GET /v1/sessions/{id}/messages` answer: merged into the thread, which then counts as loaded).
+ * `message`s (one chat message each: appended to its session's thread, deduplicated by id), `history` (a
+ * `GET /v1/sessions/{id}/messages` answer: merged into the thread, which then counts as loaded) and `removed` (the
+ * session left the server's list: dismissed, or ended and expired; its row and thread go; one older than the row's
+ * `since` is a late replay and only advances the resume id; without `at` it is this viewer's own dismiss).
  */
 
 export const SESSION_STATES = ["working", "done", "needs_you", "failed", "idle", "ended"] as const;
@@ -195,6 +197,19 @@ function history(st: SessionsState, o: Record<string, unknown>): SessionsState {
 /** The thread of a session ("empty, not loaded" when none yet). */
 export const threadOf = (st: SessionsState, host: string, sessionId: string): Thread => st.threads[sessionKey(host, sessionId)] ?? emptyThread();
 
+function removed(st: SessionsState, t: Record<string, unknown>): SessionsState {
+  if (typeof t.session_id !== "string") return st;
+  const id = str(t.id) ?? st.lastId;
+  const k = sessionKey(str(t.host) ?? st.host ?? "", t.session_id);
+  const old = st.rows[k];
+  if (!old || (typeof t.at === "number" && t.at < old.since)) return id === st.lastId ? st : { ...st, lastId: id }; // gone, or listed again since
+  const rows = { ...st.rows };
+  delete rows[k];
+  const threads = { ...st.threads };
+  delete threads[k];
+  return { ...st, lastId: id, rows, threads };
+}
+
 function transition(st: SessionsState, t: Record<string, unknown>, now: number): SessionsState {
   if (typeof t.session_id !== "string" || !isState(t.to)) return st;
   const id = str(t.id) ?? st.lastId;
@@ -229,6 +244,8 @@ export function sessionsReducer(st: SessionsState, a: SessionsAction): SessionsS
       return { ...snapshot(st, msg, a.now), status: "live" };
     case "transition":
       return transition(st, msg, a.now);
+    case "removed":
+      return removed(st, msg);
     case "resumed":
       return { ...st, complete: msg.complete !== false };
     case "message":
@@ -264,6 +281,19 @@ export const STATE_LABEL: Record<SessionState, string> = {
 
 /** The row title: the session title, else the working directory's name, else a short id. */
 export const sessionTitle = (s: Pick<Session, "title" | "cwd_name" | "session_id">) => s.title || s.cwd_name || `session ${s.session_id.slice(0, 8)}`;
+
+/** Keys (sessionKey) of the rows whose title another listed row also shows: they get a short session id. */
+export function duplicateTitles<T extends Session>(rows: Iterable<T>): Set<string> {
+  const by = new Map<string, string[]>();
+  for (const r of rows) {
+    const t = sessionTitle(r);
+    by.set(t, [...(by.get(t) ?? []), sessionKey(r.host, r.session_id)]);
+  }
+  return new Set([...by.values()].filter((ks) => ks.length > 1).flat());
+}
+
+/** The short session id shown next to a duplicate title. */
+export const shortId = (sessionId: string) => sessionId.slice(0, 8);
 
 /** "now", "12s", "4m", "3h", "2d" since `t` (epoch ms). */
 export function relTime(t: number, now: number): string {

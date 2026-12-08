@@ -1,4 +1,5 @@
-"""`agentglow serve [--host 0.0.0.0] [--port 8100] [--falkor URL] [--secret S] [--ingest-key K] [--run-idle-min M]`"""
+"""`agentglow serve [--host 0.0.0.0] [--port 8100] [--falkor URL] [--secret S] [--ingest-key K] [--run-idle-min M]
+[--session-reap-s S]`"""
 from __future__ import annotations
 
 import argparse
@@ -38,6 +39,18 @@ def capture_finals(host: str, ingest_key: str | None, env: dict | None = None) -
     return False
 
 
+def session_reap_s(arg: float | None, env: dict | None = None) -> float:
+    """--session-reap-s, else AGENTGLOW_SESSION_REAP_S, else 30 (0 = off)."""
+    from .sessions import REAP_S
+
+    if arg is not None:
+        return max(0.0, arg)
+    try:
+        return max(0.0, float((env if env is not None else os.environ).get("AGENTGLOW_SESSION_REAP_S") or REAP_S))
+    except ValueError:
+        return REAP_S
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="agentglow", description="Live 3D views of agent systems from OpenTelemetry spans")
     ap.add_argument("--version", action="version", version=f"agentglow {__version__}")
@@ -54,6 +67,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--run-idle-min", type=float, default=None,
                    help="close an open run as abandoned after this many minutes without events, unless it is waiting "
                         "(env AGENTGLOW_RUN_IDLE_MIN, default 30, 0 = off)")
+    s.add_argument("--session-reap-s", type=float, default=None,
+                   help="every this many seconds, end session-feed sessions whose Claude Code process is gone "
+                        "(~/.claude/sessions; env AGENTGLOW_SESSION_REAP_S, default 30, 0 = off)")
     args = ap.parse_args(argv)
     if args.cmd != "serve":
         ap.print_help()
@@ -91,7 +107,7 @@ def main(argv: list[str] | None = None) -> None:
                         "it can post spans. Set an ingest key before exposing this beyond localhost.", args.host)
     uvicorn.run(create_app(falkor_url=args.falkor, secret=args.secret, ingest_key=args.ingest_key,
                            capture_prompts=capture, run_idle_min=args.run_idle_min,
-                           capture_finals=finals), host=args.host,
+                           capture_finals=finals, session_reap_s=session_reap_s(args.session_reap_s)), host=args.host,
                 port=args.port, log_level="warning")
 
 

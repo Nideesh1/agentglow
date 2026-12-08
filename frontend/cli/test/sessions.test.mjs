@@ -2,7 +2,7 @@
 // snapshot, transitions, resume, sorting and filters, chat threads; and the markdown subset of the thread view.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { feedWsUrl, initialSessions, mergeMessages, messageSeq, relTime, sessionKey, sessionsReducer, sessionTitle, sortSessions, threadOf, THREAD_MAX, visibleSessions } from "../../src/scenes/shared/sessions.ts";
+import { duplicateTitles, feedWsUrl, initialSessions, mergeMessages, messageSeq, relTime, sessionKey, sessionsReducer, sessionTitle, shortId, sortSessions, threadOf, THREAD_MAX, visibleSessions } from "../../src/scenes/shared/sessions.ts";
 import { parseInline, parseMarkdown, safeHref } from "../../src/scenes/shared/markdown.ts";
 
 const T = 1_800_000_000_000;
@@ -138,6 +138,34 @@ test("mergeMessages sorts late arrivals by time, then id", () => {
 });
 
 // ---- markdown subset (markdown.ts): parsed as data, never HTML
+test("a removed frame drops the row and its thread; a late replay or an unknown session only advances the id", () => {
+  const msg = (id, sid) => ({ type: "message", id, session_id: sid, host: "mac", role: "user", text: "hi", at: T });
+  let st = run(initialSessions(), [snap([sess("a", "done", T), sess("b", "ended", T + 5)]), 1], [msg("e-m1", "b"), 2]);
+  assert.ok(threadOf(st, "mac", "b").messages.length);
+  st = run(st, [{ type: "removed", id: "e-7", session_id: "b", host: "mac", title: null, cwd_name: "B", from: "ended", at: T + 600_000, reason: "expired" }, 3]);
+  assert.deepEqual(Object.keys(st.rows), [sessionKey("mac", "a")]);
+  assert.equal(threadOf(st, "mac", "b").messages.length, 0);
+  assert.equal(st.lastId, "e-7");
+  // a replayed removal older than the row (the session was listed again since) keeps it
+  st = run(st, [tr("e-8", "b", null, "working", T + 700_000), 4], [{ type: "removed", id: "e-6", session_id: "b", host: "mac", from: "done", at: T + 10, reason: "dismissed" }, 5]);
+  assert.equal(st.rows[sessionKey("mac", "b")].state, "working");
+  assert.equal(st.lastId, "e-6");
+  const same = run(st, [{ type: "removed", id: "e-6", session_id: "zz", host: "mac", at: T }, 6]);
+  assert.equal(same, st); // unknown session, same id: nothing changes
+  // this viewer's own dismiss (no id, no at): removed at once, the resume id kept
+  st = run(st, [{ type: "removed", session_id: "a", host: "mac" }, 7]);
+  assert.equal(st.rows[sessionKey("mac", "a")], undefined);
+  assert.equal(st.lastId, "e-6");
+});
+
+test("duplicate titles: rows sharing a title are marked for a short id", () => {
+  const rows = [sess("bae15e6b-1", "working", T, { title: "AI WATCH" }), sess("f6b1161c-2", "done", T, { title: "AI WATCH" }), sess("c", "done", T, { title: "Other" }), sess("d", "done", T, { title: "Other", host: "pc" })];
+  const d = duplicateTitles(rows);
+  assert.deepEqual([...d].sort(), [sessionKey("mac", "bae15e6b-1"), sessionKey("mac", "f6b1161c-2"), sessionKey("mac", "c"), sessionKey("pc", "d")].sort());
+  assert.equal(duplicateTitles([rows[0], rows[2]]).size, 0);
+  assert.equal(shortId("f6b1161c-631b-4a17"), "f6b1161c");
+});
+
 test("markdown: code fences, lists, inline marks and safe links only", () => {
   const b = parseMarkdown("# Title\n\nSome **bold** and `code` and *em*.\nline two\n\n```ts\nconst x = 1 < 2;\n```\n\n- one\n- [two](https://example.com)\n\n1. a\n2. b\n\n> quoted\n\n---\n[bad](javascript:alert) <script>x</script>");
   assert.deepEqual(b.map((x) => x.t), ["h", "p", "code", "list", "list", "quote", "hr", "p"]);

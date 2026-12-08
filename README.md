@@ -65,6 +65,9 @@ Every Claude Code session is also listed on the **`/sessions`** page (working / 
 ended), each with its conversation as a chat thread: your prompts with `AGENTGLOW_CAPTURE_PROMPTS=1`, Claude's replies
 with `AGENTGLOW_CAPTURE_FINALS=1` (or prompt capture). Fed by the session feed (`/v1/ws`, `GET /v1/sessions`,
 `GET /v1/sessions/{id}/messages`; [docs/SPEC.md "Session feed"](docs/SPEC.md#session-feed-backend-sessionspy)).
+Sessions whose Claude Code process is gone are marked ended (the server checks `~/.claude/sessions` every 30 s,
+`AGENTGLOW_SESSION_REAP_S`) and leave the list 10 minutes later (`AGENTGLOW_ENDED_KEEP_MIN`); the x on a row (or
+Delete) dismisses one at once (`DELETE /v1/sessions/{id}`). Rows sharing a title show their short session id.
 
 ### 2. Python agents (LangChain, LangGraph, deepagents, OpenAI Agents SDK, Hatchet)
 ```bash

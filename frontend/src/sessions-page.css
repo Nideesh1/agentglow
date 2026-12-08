@@ -57,7 +57,11 @@ html, body { margin: 0; background: #04060d; }
 .sx-row > button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .sx-glow { position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; animation: sx-flash 1.6s ease-out forwards; }
 @keyframes sx-flash { 0% { box-shadow: inset 0 0 0 1px rgba(var(--sc), 0.9), 0 0 18px rgba(var(--sc), 0.4); background: rgba(var(--sc), 0.12); } 100% { box-shadow: none; background: transparent; } }
-.sx-row-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.sx-row-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-right: 26px; }
+.sx-sid { font: 500 0.82em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); }
+.sx-row > button.sx-x { position: absolute; top: 6px; right: 6px; width: 30px; min-height: 30px; padding: 0; display: grid; place-items: center; border-radius: 8px; color: var(--muted); opacity: 0.55; }
+.sx-row:hover > button.sx-x, .sx-row > button.sx-x:focus-visible { opacity: 1; }
+.sx-row > button.sx-x:hover { color: #fecdd3; background: rgba(251, 113, 133, 0.12); }
 .sx-title { flex: 1; min-width: 0; font-size: 14.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sx-since { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .sx-row-mid { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--muted); }

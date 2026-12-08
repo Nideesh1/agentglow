@@ -5,14 +5,16 @@
  * over the feed's WebSocket. Phone width: the list is the page, a tap opens the thread (Back returns).
  * Text needs capture on the server (AGENTGLOW_CAPTURE_PROMPTS / AGENTGLOW_CAPTURE_FINALS); the page says when it is off.
  * Selection lives in the URL hash (`#<session id>`), so a thread can be linked and the browser's Back works.
- * Keyboard: j / k (or the arrow keys inside the list, Home / End) move between sessions; Escape on a phone thread goes back.
+ * Keyboard: j / k (or the arrow keys inside the list, Home / End) move between sessions; Escape on a phone thread goes back;
+ * Delete (or Backspace) on a focused row dismisses it, like its x button (DELETE /v1/sessions/{id}).
+ * Rows that share a title show the short session id after it.
  */
 import "./sessions-page.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { BASE, DEMO } from "./demo";
 import { Markdown } from "./scenes/shared/MessageMarkdown";
 import { useSessionFeed, type FeedInfo } from "./scenes/shared/sessionFeed";
-import { relTime, sessionKey, sessionTitle, STATE_LABEL, threadOf, visibleSessions, type ChatMessage, type FeedStatus, type SessionRow, type SessionsState, type Thread } from "./scenes/shared/sessions";
+import { duplicateTitles, relTime, sessionKey, sessionTitle, shortId, STATE_LABEL, threadOf, visibleSessions, type ChatMessage, type FeedStatus, type SessionRow, type SessionsState, type Thread } from "./scenes/shared/sessions";
 
 const FILTER_KEY = "agentglow.sessions.activeOnly";
 const NARROW = "(max-width: 760px)";
@@ -92,7 +94,7 @@ function loadFilter(): boolean {
 }
 
 export default function SessionsPage() {
-  const { st, info, loadHistory } = useSessionFeed(!DEMO);
+  const { st, info, loadHistory, dismiss } = useSessionFeed(!DEMO);
   const narrow = useMedia(NARROW);
   const [sel, select, clearSel, swapSel] = useHashSelection();
   const [activeOnly, setActiveOnly] = useState(loadFilter);
@@ -112,7 +114,23 @@ export default function SessionsPage() {
   // a linked session the server no longer has (expired, or the server restarted): say so instead of a silent switch
   const stale = !!sel && !picked && st.status === "live" && st.snapshots > 0;
   const multiHost = new Set(all.map((r) => r.host)).size > 1; // one host: the bar names it once, rows skip the chip
+  const dups = duplicateTitles(rows); // listed rows sharing a title get their short session id
   const listRef = useRef<HTMLUListElement>(null);
+  const [said, setSaid] = useState("");
+
+  // dismiss: the row goes (every viewer gets the server's removed frame); focus and the selection move to a neighbour
+  const onDismiss = (r: SessionRow) => {
+    const i = rows.findIndex((x) => x.session_id === r.session_id && x.host === r.host);
+    const next = rows[i + 1] ?? rows[i - 1] ?? null;
+    void dismiss(r.host, r.session_id).then((ok) => {
+      setSaid(ok ? `Dismissed ${sessionTitle(r)}.` : `Could not dismiss ${sessionTitle(r)}.`);
+      if (!ok) return;
+      if (picked?.session_id === r.session_id) (next && !narrow ? swapSel(next.session_id) : clearSel());
+      if (next) listRef.current?.querySelector<HTMLElement>(`button[data-id="${CSS.escape(next.session_id)}"]`)?.focus();
+    });
+  };
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
 
   // phone: opening a thread moves focus to its title, Back returns it to the row it came from (never lost on <body>)
   const pickedId = picked?.session_id ?? "";
@@ -144,11 +162,21 @@ export default function SessionsPage() {
         return;
       }
       const inList = !!t?.closest(".sx-list");
+      const rowBtn = t?.closest<HTMLElement>(".sx-row > button");
+      const rowId = rowBtn?.dataset.id ?? rowBtn?.dataset.for;
+      if (inList && (e.key === "Delete" || e.key === "Backspace") && rowId) {
+        const r = k.rows.find((x) => x.session_id === rowId);
+        if (r) {
+          e.preventDefault();
+          dismissRef.current(r);
+        }
+        return;
+      }
       const step = e.key === "j" || (inList && e.key === "ArrowDown") ? 1 : e.key === "k" || (inList && e.key === "ArrowUp") ? -1 : 0;
       const edge = inList && (e.key === "Home" || e.key === "End") ? e.key : "";
       if ((!step && !edge) || !k.rows.length) return;
       e.preventDefault();
-      const focusedId = t?.closest<HTMLElement>(".sx-row > button")?.dataset.id;
+      const focusedId = rowId;
       const fromId = k.narrow && !k.picked ? focusedId : (k.current?.session_id ?? focusedId);
       const at = k.rows.findIndex((r) => r.session_id === fromId);
       const i = edge === "Home" ? 0 : edge === "End" ? k.rows.length - 1 : at < 0 ? (step > 0 ? 0 : k.rows.length - 1) : Math.min(k.rows.length - 1, Math.max(0, at + step));
@@ -206,19 +234,27 @@ export default function SessionsPage() {
             <Conn st={st} />
           </div>
           {narrow && stale && <StaleLink onDismiss={clearSel} />}
-          <SessionList st={st} rows={rows} all={all.length} current={current} narrow={narrow} multiHost={multiHost} listRef={listRef} onPick={select} onShowAll={toggleFilter} />
-          {rows.length > 1 && (
+          <SessionList st={st} rows={rows} all={all.length} current={current} narrow={narrow} multiHost={multiHost} dups={dups} listRef={listRef} onPick={select} onShowAll={toggleFilter} onDismiss={onDismiss} />
+          {rows.length > 0 && (
             <p className="sx-keys" aria-hidden>
-              <kbd>j</kbd> <kbd>k</kbd> to move between sessions
+              {rows.length > 1 && (
+                <>
+                  <kbd>j</kbd> <kbd>k</kbd> to move,{" "}
+                </>
+              )}
+              <kbd>Del</kbd> to dismiss
             </p>
           )}
+          <p className="sx-sr" role="status">
+            {said}
+          </p>
         </aside>
       )}
       {showThread && (
         <main className="sx-main">
           {stale && <StaleLink onDismiss={clearSel} />}
           {current ? (
-            <ThreadView key={sessionKey(current.host, current.session_id)} row={current} thread={threadOf(st, current.host, current.session_id)} info={info} st={st} multiHost={multiHost} onBack={narrow ? clearSel : null} />
+            <ThreadView key={sessionKey(current.host, current.session_id)} row={current} thread={threadOf(st, current.host, current.session_id)} info={info} st={st} multiHost={multiHost} dup={dups.has(sessionKey(current.host, current.session_id))} onBack={narrow ? clearSel : null} />
           ) : (
             <div className="sx-blank">
               <p>{st.status === "live" ? "No Claude Code sessions yet." : st.status === "denied" ? "Not authorized." : "Waiting for the session feed…"}</p>
@@ -253,7 +289,7 @@ function Conn({ st }: { st: SessionsState }) {
   );
 }
 
-function SessionList({ st, rows, all, current, narrow, multiHost, listRef, onPick, onShowAll }: { st: SessionsState; rows: SessionRow[]; all: number; current: SessionRow | null; narrow: boolean; multiHost: boolean; listRef: RefObject<HTMLUListElement | null>; onPick: (id: string) => void; onShowAll: () => void }) {
+function SessionList({ st, rows, all, current, narrow, multiHost, dups, listRef, onPick, onShowAll, onDismiss }: { st: SessionsState; rows: SessionRow[]; all: number; current: SessionRow | null; narrow: boolean; multiHost: boolean; dups: Set<string>; listRef: RefObject<HTMLUListElement | null>; onPick: (id: string) => void; onShowAll: () => void; onDismiss: (r: SessionRow) => void }) {
   const now = Date.now();
   const [focusId, setFocusId] = useState("");
   if (DEMO) return <p className="sx-empty">The session list needs a running AgentGlow server with Claude Code hooks: <code>npx agentglow setup</code>.</p>;
@@ -290,12 +326,17 @@ function SessionList({ st, rows, all, current, narrow, multiHost, listRef, onPic
         const t = threadOf(st, r.host, r.session_id);
         const last = t.messages[t.messages.length - 1];
         const preview = r.state === "needs_you" && r.needs ? r.needs : (last?.text ?? r.last_message ?? "");
+        const dup = dups.has(sessionKey(r.host, r.session_id));
+        const name = sessionTitle(r);
         return (
           <li key={sessionKey(r.host, r.session_id)} className={`sx-row${on ? " on" : ""}`} data-state={r.state}>
             {r.changedAt > 0 && now - r.changedAt < FLASH_MS * 2 && <span key={r.changedAt} className="sx-glow" aria-hidden />}
             <button data-id={r.session_id} tabIndex={r.session_id === tabId ? 0 : -1} onFocus={() => setFocusId(r.session_id)} onClick={() => onPick(r.session_id)} aria-current={on ? "true" : undefined}>
               <span className="sx-row-top">
-                <span className="sx-title">{sessionTitle(r)}</span>
+                <span className="sx-title">
+                  {name}
+                  {dup && <span className="sx-sid"> · {shortId(r.session_id)}</span>}
+                </span>
                 <span className="sx-since" title={`In this state since ${full(r.since)}`}>
                   {relTime(r.since, now)}
                   <span className="sx-sr">{relTime(r.since, now) === "now" ? "" : " ago"}</span>
@@ -316,6 +357,11 @@ function SessionList({ st, rows, all, current, narrow, multiHost, listRef, onPic
                   {preview.replace(/```[\w+#.-]*|[*_`#>]+/g, "").replace(/\s+/g, " ").trim().slice(0, 220)}
                 </span>
               )}
+            </button>
+            <button className="sx-x" data-for={r.session_id} tabIndex={r.session_id === tabId ? 0 : -1} onFocus={() => setFocusId(r.session_id)} onClick={() => onDismiss(r)} aria-label={`Dismiss ${name}${dup ? ` (${shortId(r.session_id)})` : ""}`} title="Dismiss: remove from the list (Delete). It comes back if the session is active again.">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
             </button>
           </li>
         );
@@ -396,7 +442,7 @@ function MessageBody({ text, foldable: foldNow }: { text: string; foldable: bool
   );
 }
 
-function ThreadView({ row, thread, info, st, multiHost, onBack }: { row: SessionRow; thread: Thread; info: FeedInfo; st: SessionsState; multiHost: boolean; onBack: (() => void) | null }) {
+function ThreadView({ row, thread, info, st, multiHost, dup, onBack }: { row: SessionRow; thread: Thread; info: FeedInfo; st: SessionsState; multiHost: boolean; dup: boolean; onBack: (() => void) | null }) {
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true); // follow new messages while the reader is at the bottom
   const seen = useRef(0);
@@ -470,6 +516,7 @@ function ThreadView({ row, thread, info, st, multiHost, onBack }: { row: Session
         <div className="sx-thead-main">
           <h2 title={title} tabIndex={-1}>
             {title}
+            {dup && <span className="sx-sid"> · {shortId(row.session_id)}</span>}
           </h2>
           <div className="sx-meta">
             <Pill state={row.state} />
